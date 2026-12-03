@@ -20,6 +20,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TEMPLATE = HERE / "template"
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}
+PROFILE_SKIP_DIRS = SKIP_DIRS | {"dist", "build", "tools"}
+WORKSPACE_CONTAINERS = ("apps", "packages", "services", "libs")
+PYTHON_MARKERS = ("pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile")
+TS_JS_MARKERS = (
+    "package.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "vite.config.ts",
+    "vite.config.js",
+    "next.config.ts",
+    "next.config.js",
+    "next.config.mjs",
+)
+TS_JS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 PLACEHOLDERS = ("<!-- PART", "TODO(生成)", "待补")
 HOOKS = ("pre-commit", "commit-msg", "pre-push")
 SIGNED_FILE = HERE.parent / "adopted.json"
@@ -59,24 +73,151 @@ def run_project_tool(target: Path, mode: str) -> int | None:
     flag = "--arch" if mode == "arch" else "--all"
     print(f"[checks] 用项目自带工具：{flag}")
     return subprocess.run(
-        [sys.executable, "-m", "tools.eng_checks", flag], cwd=target
+        [sys.executable, "-B", "-m", "tools.eng_checks", flag], cwd=target
     ).returncode
 
 
+def _signed_file() -> Path:
+    override = os.environ.get("GATE_ADOPTED_FILE", "").strip()
+    return Path(override) if override else SIGNED_FILE
+
+
+def find_git_root(start: Path) -> Path | None:
+    """从活动目录向上查找 .git 根目录（兼容普通仓库目录与 worktree .git 文件）。"""
+    cur = start.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _hooks_dir(repo_root: Path) -> Path:
+    dot_git = repo_root / ".git"
+    if dot_git.is_dir():
+        return dot_git / "hooks"
+    if dot_git.is_file():
+        try:
+            r = subprocess.run(
+                ["git", "rev-parse", "--git-path", "hooks"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                p = Path(r.stdout.strip())
+                return p if p.is_absolute() else (repo_root / p).resolve()
+        except OSError:
+            pass
+    return dot_git / "hooks"
+
+
+def _dir_languages(directory: Path) -> tuple[bool, bool]:
+    """检测单个目录是否包含 Python 或 TS/JS 项目特征。"""
+    has_py = any((directory / m).is_file() for m in PYTHON_MARKERS)
+    has_ts = any((directory / m).is_file() for m in TS_JS_MARKERS)
+    if has_py and has_ts:
+        return True, True
+    try:
+        for entry in directory.iterdir():
+            if not entry.is_file():
+                continue
+            suffix = entry.suffix.lower()
+            if suffix == ".py":
+                has_py = True
+            elif suffix in TS_JS_EXTS:
+                has_ts = True
+            if has_py and has_ts:
+                break
+    except OSError:
+        pass
+    return has_py, has_ts
+
+
+def detect_language_profile(root: Path) -> dict[str, object]:
+    """扫描仓库根目录、一级子目录及 apps/*/packages/* 生成 Language Profile。"""
+    candidates: list[tuple[str, Path]] = [(".", root)]
+    try:
+        first_level = sorted(
+            (p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name not in PROFILE_SKIP_DIRS),
+            key=lambda p: p.name,
+        )
+    except OSError:
+        first_level = []
+
+    for child in first_level:
+        candidates.append((child.name, child))
+        if child.name in WORKSPACE_CONTAINERS:
+            try:
+                second_level = sorted(
+                    (
+                        sub
+                        for sub in child.iterdir()
+                        if sub.is_dir() and not sub.name.startswith(".") and sub.name not in PROFILE_SKIP_DIRS
+                    ),
+                    key=lambda p: p.name,
+                )
+            except OSError:
+                second_level = []
+            for sub in second_level:
+                candidates.append((f"{child.name}/{sub.name}", sub))
+
+    py_dirs: list[str] = []
+    ts_dirs: list[str] = []
+    for rel, path in candidates:
+        has_py, has_ts = _dir_languages(path)
+        if has_py:
+            py_dirs.append(rel)
+        if has_ts:
+            ts_dirs.append(rel)
+
+    if py_dirs and ts_dirs:
+        kind = "fullstack"
+    elif py_dirs:
+        kind = "python"
+    elif ts_dirs:
+        kind = "ts/js"
+    else:
+        kind = "generic"
+    return {"kind": kind, "python": py_dirs, "ts_js": ts_dirs}
+
+
+def format_language_profile(profile: dict[str, object]) -> str:
+    kind = str(profile.get("kind", "generic"))
+    py_dirs = profile.get("python", [])
+    ts_dirs = profile.get("ts_js", [])
+    py_text = ", ".join(str(p) for p in py_dirs) if isinstance(py_dirs, list) else ""
+    ts_text = ", ".join(str(p) for p in ts_dirs) if isinstance(ts_dirs, list) else ""
+    if kind == "fullstack":
+        return f"fullstack (python: {py_text}; ts/js: {ts_text})"
+    if kind == "python":
+        return f"python ({py_text})"
+    if kind == "ts/js":
+        return f"ts/js ({ts_text})"
+    return "generic"
+
+
 def status(target: Path) -> int:
+    repo_root = find_git_root(target) or target
+    profile = detect_language_profile(repo_root)
+    print(f"[checks] Language Profile: {format_language_profile(profile)}")
     missing: list[str] = []
-    hooks = target / ".git" / "hooks"
+    hooks = _hooks_dir(repo_root)
     for name in HOOKS:
         mark = "✓" if (hooks / name).is_file() else "✗"
         print(f"  钩子 {name:<12} {mark}")
         if mark == "✗":
             missing.append(f"钩子 {name}")
     for rel in FILES:
-        mark = "✓" if (target / rel).exists() else "✗"
+        mark = "✓" if (repo_root / rel).exists() else "✗"
         print(f"  文件 {rel:<24} {mark}")
         if mark == "✗":
             missing.append(f"文件 {rel}")
-    pyproject = target / "pyproject.toml"
+    pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():
         has_mypy = "[tool.mypy]" in pyproject.read_text(
             encoding="utf-8", errors="replace"
@@ -92,9 +233,13 @@ def status(target: Path) -> int:
 
 
 def install(target: Path) -> int:
-    if not (target / ".git").is_dir():
+    repo_root = find_git_root(target)
+    if repo_root is None:
         print("[checks] 目标还不是 git 仓库，先 git init")
         return 2
+    target = repo_root
+    profile = detect_language_profile(target)
+    print(f"[checks] Language Profile: {format_language_profile(profile)}")
     for name in (".pre-commit-config.yaml", "layer_rules.toml"):
         shutil.copy2(TEMPLATE / name, target / name)
         print(f"  写入 {name}")
@@ -147,17 +292,18 @@ def install(target: Path) -> int:
 def _sign(path: str) -> None:
     """在仓库外记一笔「该项目已声明接入」。没这笔记录就只能提示、不能拦。"""
     import json
+    signed_file = _signed_file()
     data: dict[str, object] = {}
     try:
-        with SIGNED_FILE.open(encoding="utf-8") as fh:
+        with signed_file.open(encoding="utf-8") as fh:
             loaded = json.load(fh)
         if isinstance(loaded, dict):
             data = loaded
     except (OSError, ValueError):
         pass
     data[os.path.normcase(path)] = True
-    SIGNED_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SIGNED_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    signed_file.parent.mkdir(parents=True, exist_ok=True)
+    signed_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
 def main() -> int:
@@ -176,19 +322,20 @@ def main() -> int:
     if args.status:
         return status(target)
 
-    code = run_project_tool(target, args.mode)
+    repo_root = find_git_root(target) or target
+    code = run_project_tool(repo_root, args.mode)
     if code is not None:
         return code
     # 项目自带文档检查时直接调用，避免重复实现。
-    if (target / "tools" / "doc_checks" / "__init__.py").is_file():
+    if (repo_root / "tools" / "doc_checks" / "__init__.py").is_file():
         print("[checks] 用项目自带文档检查")
         return subprocess.run(
-            [sys.executable, "-m", "tools.doc_checks", "--all"], cwd=target
+            [sys.executable, "-B", "-m", "tools.doc_checks", "--all"], cwd=repo_root
         ).returncode
 
-    problems = markdown_problems(target)
+    problems = markdown_problems(repo_root)
     if not problems:
-        print(f"[checks] 通用检查通过：{target}")
+        print(f"[checks] 通用检查通过：{repo_root}")
         return 0
     for item in problems:
         print(item)

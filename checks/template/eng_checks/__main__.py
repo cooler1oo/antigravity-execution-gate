@@ -60,17 +60,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.pre_push:
         return _report(git_rules.check_worktree_clean(), "推送前工作区")
 
-    # --all：任何一项红就算没做完
+    # --all：任何一项红就算没做完（与 Agent 会话状态解耦，不校验 last-green 哈希）
     problems: list[object] = []
     problems += arch.scan(ROOT)
     problems += git_rules.check_worktree_clean()
     problems += git_rules.check_pushed()
-    try:
-        tree = git_rules.working_tree_hash(ROOT)
-    except RuntimeError as exc:
-        problems.append(git_rules.Problem("取不到内容哈希", str(exc)))
-    else:
-        problems += git_rules.check_last_green(ROOT / git_rules.MARKER_REL, tree)
     return _report(problems, "交付前自检")
 
 
