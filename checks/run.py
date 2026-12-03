@@ -70,7 +70,8 @@ def markdown_problems(target: Path) -> list[str]:
 def run_project_tool(target: Path, mode: str) -> int | None:
     if not (target / "tools" / "eng_checks" / "__init__.py").is_file():
         return None
-    flag = "--arch" if mode == "arch" else "--all"
+    flag_map = {"arch": "--arch", "guard": "--ts-guard", "all": "--all"}
+    flag = flag_map.get(mode, "--all")
     print(f"[checks] 用项目自带工具：{flag}")
     return subprocess.run(
         [sys.executable, "-B", "-m", "tools.eng_checks", flag], cwd=target
@@ -309,7 +310,7 @@ def _sign(path: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", default=".")
-    ap.add_argument("--mode", choices=["arch", "all"], default="arch")
+    ap.add_argument("--mode", choices=["arch", "guard", "all"], default="arch")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--install", action="store_true")
     args = ap.parse_args()
