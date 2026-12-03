@@ -8,7 +8,6 @@ Unknown or empty subcommand exits 0 (fail-open).
 """
 
 import base64
-import fnmatch
 import hashlib
 import json
 import os
@@ -824,6 +823,24 @@ FRONT_EXT = (".html", ".htm", ".css", ".scss", ".jsx", ".tsx", ".vue")
 FRONT_DIRS = ("/ui/", "/renderer/", "/frontend/", "/public/", "/components/", "/pages/")
 CODE_EXT = (".js", ".jsx", ".ts", ".tsx", ".vue", ".py", ".go", ".rs", ".java",
             ".c", ".cpp", ".h", ".cs", ".rb", ".php", ".swift", ".kt")
+INV_EXEMPT_FILENAMES = {
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "poetry.lock",
+    "uv.lock",
+    "cargo.lock",
+    "go.sum",
+    "pipfile.lock",
+    "composer.lock",
+    "gemfile.lock",
+    "bun.lock",
+    "bun.lockb",
+    "flake.lock",
+    "packages.lock.json",
+}
+INV_EXEMPT_SUFFIXES = (".lock", ".snap")
 
 
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -949,6 +966,18 @@ def find_protected_dir(path, cwd=""):
     return norm, ""
 
 
+def _resolve_fs_path(path, cwd=""):
+    """将目标路径结合 cwd 解析为可用于文件系统存在性检查的绝对路径。"""
+    cleaned = _strip_win_extended_prefix(path)
+    if not cleaned:
+        return ""
+    slash = cleaned.replace("\\", "/")
+    is_abs = bool(WIN_DRIVE_RE.match(slash)) or slash.startswith("//") or slash.startswith("/") or os.path.isabs(cleaned)
+    if cwd and not is_abs:
+        cleaned = os.path.join(_strip_win_extended_prefix(cwd), cleaned)
+    return os.path.abspath(cleaned)
+
+
 def normpath(path):
     return os.path.abspath(path).replace("\\", "/")
 
@@ -966,6 +995,14 @@ def is_front(path):
 def is_code(path):
     low = normpath(path).lower()
     return low.endswith(CODE_EXT) and not is_front(path)
+
+
+def is_inv_exempt_artifact(path):
+    """常见锁文件与快照文件免于 INV 拦截。"""
+    name = basename(str(path or ""))
+    if not name:
+        return False
+    return name in INV_EXEMPT_FILENAMES or name.endswith(INV_EXEMPT_SUFFIXES)
 
 
 # ---------------------------------------------------------------- exit / response
@@ -1017,42 +1054,158 @@ def tool_result_ok(tool, resp):
 
 
 # ---------------------------------------------------------------- state mutators
-def add_investigated_file(sid, path):
+GREP_LINE_RE = re.compile(
+    r"^\s*([A-Za-z]:[\\/][^\r\n:*?\"<>|]+|[^\s:*?\"<>|][^\r\n:*?\"<>|]*?\.[A-Za-z0-9_]+):\d+(?::\d+)?:"
+)
+GREP_HEADING_RE = re.compile(
+    r"^\s*(?:##\s+|File:\s+)?([A-Za-z]:[\\/][^\r\n:*?\"<>|]+|[^\s:*?\"<>|][^\r\n:*?\"<>|]*?\.[A-Za-z0-9_]+)(?:\s*\(\d+\s+match(?:es)?\))?\s*$",
+    re.IGNORECASE,
+)
+NO_MATCH_RE = re.compile(r"\b(?:no matches(?:\s+found)?|0\s+match(?:es)?)\b", re.IGNORECASE)
+
+
+def _extract_paths_from_text(text, base_dirs):
+    out = []
+    if not text or NO_MATCH_RE.search(text.strip()):
+        return out
+    for line in text.splitlines():
+        m = GREP_LINE_RE.match(line)
+        if m:
+            out.append(m.group(1).strip())
+            continue
+        hm = GREP_HEADING_RE.match(line)
+        if hm:
+            cand = hm.group(1).strip()
+            for base in base_dirs:
+                fs = _resolve_fs_path(cand, cwd=base)
+                if fs and os.path.isfile(fs):
+                    out.append(cand)
+                    break
+    return out
+
+
+def _collect_search_candidates(obj, base_dirs, out):
+    if obj is None:
+        return
+    if isinstance(obj, str):
+        stripped = obj.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                _collect_search_candidates(parsed, base_dirs, out)
+                return
+        out.extend(_extract_paths_from_text(obj, base_dirs))
+        return
+    if isinstance(obj, list):
+        for item in obj:
+            _collect_search_candidates(item, base_dirs, out)
+        return
+    if not isinstance(obj, dict):
+        return
+
+    # Skip container objects that explicitly report zero matches
+    for list_key in ("matches", "hits", "items"):
+        if list_key in obj and isinstance(obj[list_key], list) and len(obj[list_key]) == 0:
+            return
+    for count_key in ("count", "total", "matchCount", "match_count"):
+        if count_key in obj and obj[count_key] == 0:
+            return
+
+    for key in ("file", "file_path", "filePath", "AbsolutePath", "path"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append(val.strip())
+
+    files = obj.get("files")
+    if isinstance(files, list):
+        for val in files:
+            if isinstance(val, str) and val.strip():
+                out.append(val.strip())
+
+    for key in ("results", "matches", "hits", "items", "content", "data", "output", "stdout", "text"):
+        if key in obj:
+            _collect_search_candidates(obj[key], base_dirs, out)
+
+
+def extract_search_matched_files(resp, search_root="", cwd=""):
+    """从搜索工具的 PostToolUse 响应中提取命中的文件路径（不解锁未命中文件）。"""
+    base_dirs = []
+    if search_root:
+        root_fs = _resolve_fs_path(search_root, cwd=cwd)
+        if os.path.isdir(root_fs):
+            base_dirs.append(root_fs)
+    if cwd:
+        cwd_fs = _resolve_fs_path(cwd)
+        if cwd_fs and cwd_fs not in base_dirs:
+            base_dirs.append(cwd_fs)
+    if not base_dirs:
+        base_dirs.append("")
+
+    raw_candidates = []
+    _collect_search_candidates(resp, base_dirs, raw_candidates)
+
+    matched = []
+    seen = set()
+    for cand in raw_candidates:
+        resolved_fs = ""
+        resolved_norm = ""
+        for base in base_dirs:
+            fs = _resolve_fs_path(cand, cwd=base)
+            if fs and os.path.isfile(fs):
+                resolved_fs = fs
+                resolved_norm = normalize_guard_path(fs)
+                break
+        if not resolved_norm:
+            # Fallback for non-existent synthetic paths in unit payloads, still excluding known dirs
+            fs = _resolve_fs_path(cand, cwd=base_dirs[0])
+            if fs and os.path.isdir(fs):
+                continue
+            resolved_norm = normalize_guard_path(cand, cwd=base_dirs[0])
+        if resolved_norm and resolved_norm not in seen:
+            seen.add(resolved_norm)
+            matched.append(resolved_fs or resolved_norm)
+
+    # Single-file search fallback when search_root itself is an existing file and response did not report 0 matches
+    if not matched and search_root:
+        root_fs = _resolve_fs_path(search_root, cwd=cwd)
+        if root_fs and os.path.isfile(root_fs):
+            text_blob = ""
+            if isinstance(resp, dict):
+                text_blob = str(resp.get("output") or resp.get("stdout") or resp.get("text") or "")
+                empty_matches = any(
+                    isinstance(resp.get(k), list) and len(resp[k]) == 0
+                    for k in ("matches", "hits", "results")
+                )
+            else:
+                text_blob = str(resp or "")
+                empty_matches = False
+            if not empty_matches and not NO_MATCH_RE.search(text_blob):
+                matched.append(root_fs)
+
+    return matched
+
+
+def add_investigated_file(sid, path, cwd=""):
     if not path:
         return
-    full = os.path.abspath(str(path))
+    norm = normalize_guard_path(path, cwd=cwd)
+    if not norm:
+        return
     inv = load(sid, "investigated")
-    files = cap(list(inv.get("files", [])) + [full])
-    roots = list(inv.get("roots", []))
-    roots = cap(roots + [os.path.dirname(full)])
-    inv.update({"files": files, "roots": roots, "at": time.time()})
+    files = cap(list(inv.get("files", [])) + [norm])
+    inv.update({"files": files, "at": time.time()})
     save(sid, "investigated", inv)
 
 
-def add_investigated_root(sid, root, pattern):
-    inv = load(sid, "investigated")
-    roots = list(inv.get("roots", []))
-    globs = list(inv.get("globs", []))
-    if root:
-        roots = cap(roots + [os.path.abspath(str(root))])
-    if pattern:
-        globs = cap(globs + [str(pattern)])
-    inv.update({"roots": roots, "globs": globs, "at": time.time()})
-    save(sid, "investigated", inv)
-
-
-def target_investigated(path, inv):
-    full = normpath(path)
+def target_investigated(path, inv, cwd=""):
+    target_norm = normalize_guard_path(path, cwd=cwd)
+    if not target_norm:
+        return False
     for item in inv.get("files", []):
-        if normpath(item) == full:
-            return True
-    for root in inv.get("roots", []):
-        root_n = normpath(root).rstrip("/")
-        if full.startswith(root_n + "/"):
-            return True
-    for pattern in inv.get("globs", []):
-        pat = str(pattern).replace("\\", "/")
-        if fnmatch.fnmatchcase(full, pat) or fnmatch.fnmatchcase(full.split("/")[-1], pat):
+        if normalize_guard_path(item, cwd=cwd) == target_norm:
             return True
     return False
 
@@ -1062,12 +1215,14 @@ def clear_verification(sid):
         drop_state(sid, kind)
 
 
-def finish_edit(sid, path):
+def finish_edit(sid, path, cwd=""):
     if not path:
         return
-    full = os.path.abspath(path)
+    full = _resolve_fs_path(path, cwd=cwd)
+    norm_key = normalize_guard_path(path, cwd=cwd)
     pending = load(sid, "pending_edits")
     if isinstance(pending, dict):
+        pending.pop(norm_key, None)
         pending.pop(full, None)
         save(sid, "pending_edits", pending)
     if not (is_code(full) or is_front(full)):
@@ -1088,30 +1243,47 @@ def finish_edit(sid, path):
     clear_verification(sid)
 
 
-def drop_pending(sid, tool, ti):
+def drop_pending(sid, tool, ti, cwd=""):
     if tool not in ("Edit", "Write", "MultiEdit"):
         return
-    path = ti.get("file_path") or ti.get("path")
-    if not path:
+    raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
+    if not raw_paths:
+        single = ti.get("file_path") or ti.get("path")
+        raw_paths = [single] if single else []
+    if not raw_paths:
         return
-    full = os.path.abspath(str(path))
     pending = load(sid, "pending_edits")
-    if isinstance(pending, dict) and full in pending:
-        pending.pop(full, None)
+    if not isinstance(pending, dict):
+        return
+    changed = False
+    for path in raw_paths:
+        if not path:
+            continue
+        for key in (normalize_guard_path(path, cwd=cwd), _resolve_fs_path(path, cwd=cwd)):
+            if key in pending:
+                pending.pop(key, None)
+                changed = True
+    if changed:
         save(sid, "pending_edits", pending)
 
 
-def failure_affects_verification(tool, ti, sid):
+def failure_affects_verification(tool, ti, sid, cwd=""):
     if tool in ("Bash", "PowerShell"):
         cmd = str(ti.get("command") or "")
         return test_cmd(cmd) or cdp_request(cmd)
     if tool.startswith(DEVTOOLS_VERIFY_PREFIXES):
         return True
     if tool in ("Edit", "Write", "MultiEdit"):
-        path = ti.get("file_path") or ti.get("path")
-        if not path:
-            return False
-        return os.path.abspath(str(path)) in load(sid, "pending_edits")
+        raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
+        if not raw_paths:
+            single = ti.get("file_path") or ti.get("path")
+            raw_paths = [single] if single else []
+        pending = load(sid, "pending_edits")
+        for path in raw_paths:
+            if not path:
+                continue
+            if normalize_guard_path(path, cwd=cwd) in pending or _resolve_fs_path(path, cwd=cwd) in pending:
+                return True
     return False
 
 
@@ -1176,13 +1348,17 @@ def cmd_pre(inp):
         pending = load(sid, "pending_edits")
         pending_changed = False
         for target in raw_paths:
-            if target and (is_code(target) or is_front(target)):
-                full = os.path.abspath(str(target))
-                is_new_write = tool == "Write" and not os.path.exists(full)
-                if not is_new_write and not target_investigated(full, inv):
-                    deny("改代码前必须先调查目标文件/目录：%s。先 Read 它，或 Glob/Grep 它的父目录。（规则 INV）" % full,
+            if not target:
+                continue
+            fs_path = _resolve_fs_path(target, cwd=cwd)
+            if is_code(fs_path) or is_front(fs_path):
+                norm_target = normalize_guard_path(target, cwd=cwd)
+                is_new_file = tool in ("Write", "MultiEdit") and not os.path.exists(fs_path)
+                is_exempt = is_new_file or is_inv_exempt_artifact(fs_path)
+                if not is_exempt and not target_investigated(target, inv, cwd=cwd):
+                    deny("改代码前必须先调查目标文件：%s。请先阅读目标文件或经搜索命中后再修改。（规则 INV）" % (norm_target or target),
                          sid=sid, tool=tool, rule="INV")
-                pending[full] = time.time()
+                pending[norm_target or fs_path] = time.time()
                 pending_changed = True
         if pending_changed:
             save(sid, "pending_edits", pending)
@@ -1205,10 +1381,11 @@ def cmd_post(inp, ok):
     if not tool:
         log("post-unknown", sid=sid)
         return
+    cwd = str(inp.get("cwd") or "")
     if not ok or not tool_result_ok(tool, resp):
         log("post-fail", decision="failure", tool=tool, sid=sid, exit_code=exit_code(resp))
-        affects = failure_affects_verification(tool, ti, sid)
-        drop_pending(sid, tool, ti)
+        affects = failure_affects_verification(tool, ti, sid, cwd=cwd)
+        drop_pending(sid, tool, ti, cwd=cwd)
         if affects:
             clear_verification(sid)
         return
@@ -1217,20 +1394,21 @@ def cmd_post(inp, ok):
         raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
         if raw_paths:
             for p in raw_paths:
-                add_investigated_file(sid, p)
+                add_investigated_file(sid, p, cwd=cwd)
         else:
-            add_investigated_file(sid, ti.get("file_path") or ti.get("path"))
-    elif tool in ("Glob", "Grep"):
-        add_investigated_root(sid, ti.get("path") or ti.get("root"),
-                              ti.get("pattern") or ti.get("glob"))
+            add_investigated_file(sid, ti.get("file_path") or ti.get("path"), cwd=cwd)
+    elif tool == "Grep":
+        search_root = str(ti.get("path") or ti.get("root") or "")
+        for matched in extract_search_matched_files(resp, search_root=search_root, cwd=cwd):
+            add_investigated_file(sid, matched, cwd=cwd)
     elif tool in ("Edit", "Write", "MultiEdit"):
         raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
         if raw_paths:
             for p in raw_paths:
-                finish_edit(sid, str(p) if p else "")
+                finish_edit(sid, str(p) if p else "", cwd=cwd)
         else:
             path = ti.get("file_path") or ti.get("path")
-            finish_edit(sid, str(path) if path else "")
+            finish_edit(sid, str(path) if path else "", cwd=cwd)
     elif tool == "BrowserVerify" or tool.startswith(DEVTOOLS_VERIFY_PREFIXES):
         edit_seq = int(load(sid, "changed").get("edit_seq") or 0)
         save(sid, "verified", {
