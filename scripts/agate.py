@@ -71,6 +71,11 @@ def _first(args, keys):
     return ""
 
 
+def _is_abs_like(path):
+    s = str(path or "").replace("\\", "/")
+    return os.path.isabs(path) or s.startswith("/") or (len(s) >= 2 and s[0].isalpha() and s[1] == ":")
+
+
 def _tool_input(name, args):
     """Normalise Antigravity's PascalCase args into gate's snake_case keys."""
     out = {}
@@ -91,7 +96,7 @@ def _tool_input(name, args):
         for item in args["edits"]:
             if isinstance(item, dict) and item.get("path"):
                 p = str(item["path"])
-                if cwd and not os.path.isabs(p):
+                if cwd and not _is_abs_like(p):
                     p = os.path.join(cwd, p)
                 paths.append(p)
         if paths:
@@ -207,6 +212,18 @@ def do_pre(inp):
     emit(_pass_decision())
 
 
+def _extract_output_text(inp):
+    resp = inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
+    if isinstance(resp, dict):
+        parts = []
+        for k in ("output", "stdout", "stderr", "text", "content"):
+            val = resp.get(k)
+            if val:
+                parts.append(str(val))
+        return "\n".join(parts)
+    return str(resp or "")
+
+
 def _extract_failed_exit(inp):
     """从 PostToolUse 载荷里尽量识别非 0 退出码，防止测试跑红却被当成验证通过。"""
     import re
@@ -222,9 +239,7 @@ def _extract_failed_exit(inp):
                     pass
         if resp.get("is_error") is True or resp.get("error"):
             return 1
-        text = str(resp.get("output") or resp.get("stdout") or resp.get("stderr") or "")
-    else:
-        text = str(resp or "")
+    text = _extract_output_text(inp)
     m = re.search(r"Command exited with code\s+([1-9]\d*)", text)
     if m:
         return int(m.group(1))
@@ -235,15 +250,17 @@ def do_post(inp):
     payload = _payload(inp, "PostToolUse")
     error = inp.get("error") or inp.get("toolError") or ""
     failed_code = _extract_failed_exit(inp)
+    out_text = _extract_output_text(inp)[:8192]
     if error or failed_code:
         payload["hook_event_name"] = "PostToolUseFailure"
         payload["tool_response"] = {
             "error": str(error or ("exit_code=%d" % failed_code))[:400],
             "exit_code": failed_code or 1,
+            "output": out_text,
         }
         ok = False
     else:
-        payload["tool_response"] = {"exit_code": 0}
+        payload["tool_response"] = {"exit_code": 0, "output": out_text}
         ok = True
     _call(gate_core.cmd_post, payload, ok)
     emit({})
