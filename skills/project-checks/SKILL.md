@@ -6,18 +6,19 @@ disable-model-invocation: true
 
 # Project Checks
 
-这是 WorkBuddy `~/.workbuddy/gate/checks` 的移植版，**不是**全局 Stop 检查器。
+面向 Python、TS/JS 及全栈 Monorepo 的多语言项目级质量闸，**不是**全局 Stop 检查器。
 
 ## 它是什么
 
-- `checks/run.py`：CLI，四个动作：
-  - `--status --target <项目>`：查这个项目有没有装规则（缺一项退出码 1）。
-  - `--install --target <项目>`：把 `template/` 和三个 git hooks 装进项目。
-  - `--mode arch --target <项目>`：跑架构边界检查（`tools.eng_checks --arch`）。
-  - `--mode all --target <项目>`：跑项目自带文档检查（`tools.doc_checks --all`），其中包含 `reuse.py` 的“复用调研”校验。
+- `checks/run.py`：CLI，五个动作（均支持从子目录自动向上定位 `.git` 根并识别 **Language Profile**）：
+  - `--status --target <项目>`：输出仓库 Language Profile（Python / TS/JS / fullstack Monorepo）并检查规则与 Git 钩子是否就位（缺一项退出码 1）。
+  - `--install --target <项目>`：把通用多语言 `template/` 和三个 Git 钩子（`pre-commit` / `commit-msg` / `pre-push`）装进仓库根目录。
+  - `--mode arch --target <项目>`：跑跨语言架构边界检查（`tools.eng_checks --arch`，Python 与 TS/JS 共用 `layer_rules.toml`）。
+  - `--mode guard --target <项目>`：跑零依赖 TS/JS 双轨通用守卫（`tools.eng_checks --ts-guard`：密钥泄露、`.env` 暂存、`@ts-ignore`、`as any`、空 `catch {}`、`debugger;`、前端越权导入 Node 服务端模块）。
+  - `--mode all --target <项目>`：跑交付前全量自检（`tools.eng_checks --all` 或文档检查），并按 Language Profile 自适应调用本地 `tsc --noEmit` / Biome / ESLint；若存在 `tsconfig.json` 但找不到 `tsc`，会输出显式 `WARNING` 而非静默跳过。
 - `template/doc_checks/reuse.py`：检查设计文档里的 `## 复用调研` 表；strict 只对 `docs/tech`，lite 对 `docs/prd`/`docs/specs`/`docs/research`。
-- `template/eng_checks/`：架构边界（通用声明式）、提交信息、提交大小、工作区干净、未推送提交。
-- `template/.pre-commit-config.yaml`：通用多语言模板（Python 文件触发 ruff / arch，所有项目触发 commit-size / doc / commit-msg / pre-push；mypy 可按需启用）。
+- `template/eng_checks/`：跨语言架构边界（`arch.py`）、TS/JS 双轨通用守卫（`ts_guard.py`）、人机解耦的提交信息/提交大小/工作区干净/未推送检查（`git_rules.py`）。
+- `template/.pre-commit-config.yaml`：通用多语言模板（Python 文件触发 ruff，Python/TS/JS 共用跨语言 `arch-boundaries`，TS/JS 与 `.env` 触发 `ts-universal-guard`，所有项目触发 `commit-size` / `doc-checks` / `commit-msg` / `pre-push`；mypy 可按需启用）。
 
 ## 硬约束
 
@@ -36,10 +37,13 @@ python "$env:USERPROFILE\.gemini\config\plugins\execution-gate\checks\run.py" --
 # 已确认项目结构、并改好 layer_rules.toml 后，才装
 python "$env:USERPROFILE\.gemini\config\plugins\execution-gate\checks\run.py" --install --target .
 
-# 架构边界
+# 跨语言架构边界
 python "$env:USERPROFILE\.gemini\config\plugins\execution-gate\checks\run.py" --mode arch --target .
 
-# 文档全量（含 reuse.py）
+# TS/JS 零依赖双轨通用守卫
+python "$env:USERPROFILE\.gemini\config\plugins\execution-gate\checks\run.py" --mode guard --target .
+
+# 交付前全量检查（含自适应本地 tsc / Biome / ESLint）
 python "$env:USERPROFILE\.gemini\config\plugins\execution-gate\checks\run.py" --mode all --target .
 ```
 

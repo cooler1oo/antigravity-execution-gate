@@ -14,7 +14,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import arch, git_rules
+from . import arch, git_rules, ts_guard
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -34,17 +34,25 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--arch", action="store_true", help="架构边界（CI 用）")
     g.add_argument(
+        "--ts-guard",
+        action="store_true",
+        help="TS/JS 双轨通用守卫（密钥/类型逃逸/吞错/前端越权）",
+    )
+    g.add_argument(
         "--commit-msg", metavar="FILE", help="校验提交信息（① commit-msg 钩子）"
     )
     g.add_argument("--staged", action="store_true", help="校验提交大小（① 钩子）")
     g.add_argument("--pre-push", action="store_true", help="推送前工作区必须干净")
     g.add_argument(
-        "--all", action="store_true", help="交付前自检：架构 + 干净 + 已推送"
+        "--all", action="store_true", help="交付前自检：架构 + 守卫 + 干净 + 已推送"
     )
     args = ap.parse_args(argv)
 
     if args.arch:
         return _report(arch.scan(ROOT), "架构边界")
+
+    if args.ts_guard:
+        return _report(ts_guard.scan(ROOT), "TS/JS 通用守卫")
 
     if args.commit_msg:
         text = Path(args.commit_msg).read_text(encoding="utf-8")
@@ -60,17 +68,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.pre_push:
         return _report(git_rules.check_worktree_clean(), "推送前工作区")
 
-    # --all：任何一项红就算没做完
+    # --all：任何一项红就算没做完（与 Agent 会话状态解耦，不校验 last-green 哈希）
     problems: list[object] = []
     problems += arch.scan(ROOT)
+    problems += ts_guard.scan(ROOT)
     problems += git_rules.check_worktree_clean()
     problems += git_rules.check_pushed()
-    try:
-        tree = git_rules.working_tree_hash(ROOT)
-    except RuntimeError as exc:
-        problems.append(git_rules.Problem("取不到内容哈希", str(exc)))
-    else:
-        problems += git_rules.check_last_green(ROOT / git_rules.MARKER_REL, tree)
     return _report(problems, "交付前自检")
 
 

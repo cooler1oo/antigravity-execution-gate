@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "\"D:\\python\\python.exe\" \"C:\\Users\\39681\\.gemini\\config\\plugins\\execution-gate\\scripts\\agate.py\" session",
+        "command": "python scripts/agate.py session",
         "timeout": 10
       }
     ],
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"D:\\python\\python.exe\" \"C:\\Users\\39681\\.gemini\\config\\plugins\\execution-gate\\scripts\\agate.py\" pre",
+            "command": "python scripts/agate.py pre",
             "timeout": 8
           }
         ]
@@ -25,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"D:\\python\\python.exe\" \"C:\\Users\\39681\\.gemini\\config\\plugins\\execution-gate\\scripts\\agate.py\" post",
+            "command": "python scripts/agate.py post",
             "timeout": 8
           }
         ]
@@ -34,7 +34,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "\"D:\\python\\python.exe\" \"C:\\Users\\39681\\.gemini\\config\\plugins\\execution-gate\\scripts\\agate.py\" stop",
+        "command": "python scripts/agate.py stop",
         "timeout": 8
       }
     ]

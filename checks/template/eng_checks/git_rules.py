@@ -12,13 +12,10 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import re
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 SUBJECT_RE = re.compile(
@@ -147,70 +144,4 @@ def check_pushed() -> list[Problem]:
         ]
     if ahead:
         return [Problem("有未推送提交", f"{ahead} 个提交只在本地，git push")]
-    return []
-
-
-# ── 「测试跑过」的留痕 ───────────────────────────────────────
-#
-# 为什么记内容哈希而不是 commit 号：测试几乎总是在提交之前跑，提交之后 HEAD 变了
-# 但内容没变。用 commit 号比对会让这条检查每次都红，等于废掉。git 的 tree 哈希
-# 正好是「这批文件的内容」，提交不改内容，所以比对能对上。
-
-MARKER_REL = Path(".pytest_cache") / "kb-last-green.json"
-
-
-def working_tree_hash(root: Path | None = None) -> str:
-    """工作区内容的哈希：按「路径+内容」算，与有没有提交无关。
-
-    试过 `git stash create` 的 tree，有两个误判：不含未跟踪文件；且同一份内容在
-    「未跟踪」与「已提交」两种状态下算出的值不同，于是每次提交后留痕都失效。
-    改为直接读工作区文件——集合取 `git ls-files` 加未跟踪文件，提交前后一致。
-    """
-    base = Path(root) if root is not None else Path.cwd()
-    tracked = _git("ls-files", cwd=root).splitlines()
-    others = _git("ls-files", "--others", "--exclude-standard", cwd=root).splitlines()
-    paths = sorted({p for p in [*tracked, *others] if p.strip()})
-
-    digest = hashlib.sha256()
-    for rel in paths:
-        digest.update(rel.encode("utf-8"))
-        digest.update(b"\0")
-        try:
-            digest.update((base / rel).read_bytes())
-        except OSError:
-            digest.update(b"<missing>")
-        digest.update(b"\0")
-    return digest.hexdigest()
-
-
-def write_last_green(marker: Path, tree: str, at: datetime) -> None:
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(
-        json.dumps({"tree": tree, "at": at.isoformat()}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
-
-def read_last_green(marker: Path) -> dict[str, str] | None:
-    try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def check_last_green(marker: Path, current_tree: str) -> list[Problem]:
-    """交付前必须有「当前这份内容跑过测试且全绿」的记录。"""
-    data = read_last_green(marker)
-    if not data:
-        return [Problem("没跑过测试", "先跑 python -m pytest，绿灯之后才算做完")]
-    if not current_tree:
-        return [Problem("取不到内容哈希", "确认在 git 仓库里执行")]
-    if data.get("tree") != current_tree:
-        return [
-            Problem(
-                "测试不是这份内容跑的",
-                "自上次绿灯之后内容变过，重跑 python -m pytest",
-            )
-        ]
     return []

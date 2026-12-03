@@ -12,6 +12,7 @@ Standard library only. Fail-open: any internal error exits 0 with no decision.
 import io
 import json
 import os
+import re
 import sys
 import contextlib
 
@@ -71,6 +72,11 @@ def _first(args, keys):
     return ""
 
 
+def _is_abs_like(path):
+    s = str(path or "").replace("\\", "/")
+    return os.path.isabs(path) or s.startswith("/") or (len(s) >= 2 and s[0].isalpha() and s[1] == ":")
+
+
 def _tool_input(name, args):
     """Normalise Antigravity's PascalCase args into gate's snake_case keys."""
     out = {}
@@ -91,7 +97,7 @@ def _tool_input(name, args):
         for item in args["edits"]:
             if isinstance(item, dict) and item.get("path"):
                 p = str(item["path"])
-                if cwd and not os.path.isabs(p):
+                if cwd and not _is_abs_like(p):
                     p = os.path.join(cwd, p)
                 paths.append(p)
         if paths:
@@ -104,14 +110,14 @@ def _tool_input(name, args):
             vals = args.get(key)
             if isinstance(vals, list):
                 for v in vals:
-                    p = str(v).split(":", 1)[0]
+                    p = re.sub(r":\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$", "", str(v).strip())
                     if p:
-                        paths.append(os.path.join(cwd, p) if cwd and not os.path.isabs(p) else p)
+                        paths.append(os.path.join(cwd, p) if cwd and not _is_abs_like(p) else p)
         if isinstance(args.get("slices"), list):
             for s in args["slices"]:
                 if isinstance(s, dict) and s.get("path"):
-                    p = str(s["path"])
-                    paths.append(os.path.join(cwd, p) if cwd and not os.path.isabs(p) else p)
+                    p = str(s["path"]).strip()
+                    paths.append(os.path.join(cwd, p) if cwd and not _is_abs_like(p) else p)
         if paths:
             out["file_path"] = paths[0]
             out["file_paths"] = paths
@@ -207,10 +213,25 @@ def do_pre(inp):
     emit(_pass_decision())
 
 
+def _raw_response(inp):
+    return inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
+
+
+def _extract_output_text(inp):
+    resp = _raw_response(inp)
+    if isinstance(resp, dict):
+        parts = []
+        for k in ("output", "stdout", "stderr", "text", "content"):
+            val = resp.get(k)
+            if val:
+                parts.append(str(val))
+        return "\n".join(parts)
+    return str(resp or "")
+
+
 def _extract_failed_exit(inp):
     """从 PostToolUse 载荷里尽量识别非 0 退出码，防止测试跑红却被当成验证通过。"""
-    import re
-    resp = inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
+    resp = _raw_response(inp)
     if isinstance(resp, dict):
         for k in ("exit_code", "exitCode", "code"):
             if k in resp:
@@ -222,12 +243,14 @@ def _extract_failed_exit(inp):
                     pass
         if resp.get("is_error") is True or resp.get("error"):
             return 1
-        text = str(resp.get("output") or resp.get("stdout") or resp.get("stderr") or "")
-    else:
-        text = str(resp or "")
+    text = _extract_output_text(inp)
     m = re.search(r"Command exited with code\s+([1-9]\d*)", text)
     if m:
         return int(m.group(1))
+    if re.search(r"(?m)^\s*##\s*\[FAIL", text) or re.search(
+        r"\bChecks:\s*\d+/\d+\s+passed,\s*[1-9]\d*\s+failed\b", text, re.IGNORECASE
+    ):
+        return 1
     return 0
 
 
@@ -235,15 +258,24 @@ def do_post(inp):
     payload = _payload(inp, "PostToolUse")
     error = inp.get("error") or inp.get("toolError") or ""
     failed_code = _extract_failed_exit(inp)
+    out_text = _extract_output_text(inp)[:8192]
     if error or failed_code:
         payload["hook_event_name"] = "PostToolUseFailure"
         payload["tool_response"] = {
             "error": str(error or ("exit_code=%d" % failed_code))[:400],
             "exit_code": failed_code or 1,
+            "output": out_text,
         }
         ok = False
     else:
-        payload["tool_response"] = {"exit_code": 0}
+        raw_resp = _raw_response(inp)
+        if isinstance(raw_resp, dict):
+            resp_obj = dict(raw_resp)
+            resp_obj.setdefault("exit_code", 0)
+            resp_obj.setdefault("output", out_text)
+            payload["tool_response"] = resp_obj
+        else:
+            payload["tool_response"] = {"exit_code": 0, "output": out_text}
         ok = True
     _call(gate_core.cmd_post, payload, ok)
     emit({})
