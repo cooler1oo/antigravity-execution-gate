@@ -167,7 +167,7 @@ def default_state(kind):
     if kind == "investigated":
         return {"files": [], "roots": [], "globs": [], "at": time.time()}
     if kind == "changed":
-        return {"code": [], "front": [], "files": [], "at": time.time()}
+        return {"code": [], "front": [], "files": [], "edit_seq": 0, "at": time.time()}
     if kind == "need_verify":
         return {"files": [], "at": time.time()}
     return {}
@@ -300,9 +300,9 @@ def read_stdin():
 
 
 # ---------------------------------------------------------------- command helpers
-def split_segments(cmd):
-    """Quote-aware split on &&, ||, ;, |, newline."""
-    segments = []
+def _split_with_ops(cmd):
+    """Quote-aware split returning [(segment, trailing_op), ...]."""
+    items = []
     buf = []
     quote = None
     i = 0
@@ -321,21 +321,60 @@ def split_segments(cmd):
                 quote = ch
                 buf.append(ch)
             elif ch == "&" and i + 1 < length and cmd[i + 1] == "&":
-                segments.append("".join(buf))
+                items.append(("".join(buf).strip(), "&&"))
                 buf = []
                 i += 1
             elif ch == "|" and i + 1 < length and cmd[i + 1] == "|":
-                segments.append("".join(buf))
+                items.append(("".join(buf).strip(), "||"))
                 buf = []
                 i += 1
             elif ch in (";", "|", "\n"):
-                segments.append("".join(buf))
+                items.append(("".join(buf).strip(), ch))
                 buf = []
             else:
                 buf.append(ch)
         i += 1
-    segments.append("".join(buf))
-    return [s.strip() for s in segments if s.strip()]
+    items.append(("".join(buf).strip(), ""))
+    return items
+
+
+def split_segments(cmd):
+    """Quote-aware split on &&, ||, ;, |, newline."""
+    return [seg for seg, _op in _split_with_ops(cmd) if seg]
+
+
+def _verifiable_segments(cmd):
+    """Extract command segments whose exit code is not masked by `||`, `;`, or `|`."""
+    items = _split_with_ops(cmd)
+    if any(op == "||" for _seg, op in items):
+        return []
+    # Split into `;`/`\n` statements and keep only the final non-empty statement
+    statements = []
+    current = []
+    for seg, op in items:
+        if seg:
+            current.append((seg, op))
+        if op in (";", "\n"):
+            if current:
+                statements.append(current)
+                current = []
+    if current:
+        statements.append(current)
+    if not statements:
+        return []
+    last_stmt = statements[-1]
+    # Within the last statement, exclude any segment piped into another command (`|`)
+    valid = []
+    skip_next = False
+    for seg, op in last_stmt:
+        if skip_next:
+            skip_next = (op == "|")
+            continue
+        if op == "|":
+            skip_next = True
+            continue
+        valid.append(seg)
+    return valid
 
 
 def strip_env_assign(segment):
@@ -586,18 +625,27 @@ def danger(cmd, _depth=0):
     return "R7-ENC"
 
 
-TEST_FIRST = {
-    "pytest", "py.test", "py_compile", "tsc", "eslint", "ruff", "mypy", "flake8",
-    "vitest", "jest", "playwright", "mvn", "gradle",
+REAL_TEST_FIRST = {
+    "pytest", "py.test", "vitest", "jest", "playwright", "mocha", "ava",
+    "tap", "phpunit", "rspec", "ctest", "nosetests",
 }
-TEST_SUB = {
+STATIC_CHECK_FIRST = {
+    "py_compile", "tsc", "eslint", "ruff", "mypy", "flake8", "biome",
+    "pyright", "pylint", "bandit",
+}
+TEST_FIRST = REAL_TEST_FIRST | STATIC_CHECK_FIRST | {"mvn", "gradle"}
+REAL_TEST_SUB = {
     ("yarn", "test"), ("pnpm", "test"), ("bun", "test"),
-    ("go", "build"), ("go", "test"), ("cargo", "check"), ("cargo", "test"),
-    ("dotnet", "build"), ("dotnet", "test"), ("mvn", "test"), ("gradle", "test"),
-    ("php", "-l"), ("ruby", "-c"),
-    ("npx", "tsc"), ("npx", "vitest"), ("npx", "jest"), ("npx", "eslint"), ("npx", "playwright"),
-    ("uv", "run"), ("poetry", "run"),
+    ("go", "test"), ("cargo", "test"), ("dotnet", "test"),
+    ("mvn", "test"), ("gradle", "test"),
+    ("npx", "vitest"), ("npx", "jest"), ("npx", "playwright"), ("npx", "mocha"),
 }
+STATIC_CHECK_SUB = {
+    ("go", "build"), ("go", "vet"), ("cargo", "check"), ("dotnet", "build"),
+    ("php", "-l"), ("ruby", "-c"),
+    ("npx", "tsc"), ("npx", "eslint"), ("npx", "biome"),
+}
+TEST_SUB = REAL_TEST_SUB | STATIC_CHECK_SUB | {("uv", "run"), ("poetry", "run")}
 CDP_FIRST = {"curl", "curl.exe", "invoke-webrequest", "iwr", "invoke-restmethod", "irm"}
 CDP_HOSTS = ("127.0.0.1:9333", "localhost:9333")
 
@@ -609,46 +657,154 @@ def first_segment_tokens(cmd):
     return tokens(strip_env_assign(segments[0]))
 
 
-def _segment_is_test(segment):
+def _segment_verify_tier(segment):
+    """Return 'test', 'static_check', or '' for a single command segment."""
     toks = tokens(strip_env_assign(segment))
     if not toks:
-        return False
+        return ""
     bases = [wrapper_stem(t) for t in toks]
     first = bases[0]
-    if first in TEST_FIRST:
-        return True
+    if first in REAL_TEST_FIRST:
+        return "test"
+    if first in STATIC_CHECK_FIRST:
+        return "static_check"
     if first == "npm":
         # AUD-019：只有 npm test / npm run test[:*] 才算验证；任意 npm run <script> 不算
         if len(bases) < 2:
-            return False
+            return ""
         if bases[1] == "test":
-            return True
+            return "test"
         if bases[1] == "run" and len(bases) >= 3:
             script = bases[2]
-            return script == "test" or script.startswith("test:") or script.startswith("test-")
-        return False
+            if script == "test" or script.startswith("test:") or script.startswith("test-"):
+                return "test"
+        return ""
     if first in ("uv", "poetry") and len(bases) >= 3 and bases[1] == "run":
-        return _segment_is_test(" ".join(toks[2:]))
+        return _segment_verify_tier(" ".join(toks[2:]))
     if is_interpreter(basename(toks[0])):
-        if len(bases) >= 3 and bases[1] == "-m" and bases[2] in ("pytest", "py_compile", "unittest", "mypy", "ruff"):
-            return True
+        if len(bases) >= 3 and bases[1] == "-m":
+            if bases[2] in ("pytest", "unittest"):
+                return "test"
+            if bases[2] in ("py_compile", "mypy", "ruff", "flake8", "pyright"):
+                return "static_check"
         for tok in toks[1:]:
             low = tok.replace("\\", "/").lower()
             if re.search(r"(?:^|/)test_[^/]*\.py$", low) or re.search(r"[^/]*_test\.py$", low):
-                return True
-        return False
+                return "test"
+        return ""
     if first in ("pwsh", "powershell"):
-        return any(re.search(r"test.*\.ps1$", t.replace("\\", "/").lower()) for t in toks[1:])
+        if any(re.search(r"test.*\.ps1$", t.replace("\\", "/").lower()) for t in toks[1:]):
+            return "test"
+        return ""
     if first == "node":
-        return any(re.search(r"test.*\.(?:js|mjs|cjs|ts)$", t.replace("\\", "/").lower()) for t in toks[1:])
-    if len(bases) > 1 and (first, bases[1]) in TEST_SUB:
-        return True
-    return False
+        if "--test" in toks[1:]:
+            return "test"
+        if any(re.search(r"test.*\.(?:js|mjs|cjs|ts)$", t.replace("\\", "/").lower()) for t in toks[1:]):
+            return "test"
+        return ""
+    if len(bases) > 1:
+        pair = (first, bases[1])
+        if pair in REAL_TEST_SUB:
+            return "test"
+        if pair in STATIC_CHECK_SUB:
+            return "static_check"
+    return ""
+
+
+def verify_tier(cmd):
+    """Classify a verification command into 'test', 'static_check', or ''."""
+    best = ""
+    for seg in _verifiable_segments(cmd):
+        tier = _segment_verify_tier(seg)
+        if tier == "test":
+            return "test"
+        if tier == "static_check":
+            best = "static_check"
+    return best
 
 
 def test_cmd(cmd):
-    segments = [s for s in split_segments(cmd) if s]
-    return any(_segment_is_test(s) for s in segments)
+    return bool(verify_tier(cmd))
+
+
+_TEST_DIR_NAMES = {"tests", "test", "__tests__", "spec"}
+_TEST_FILE_RE = re.compile(
+    r"^(?:test_.*\.py|.*_test\.(?:py|go)|.*\.(?:test|spec)\.(?:[cm]?js|jsx|[cm]?ts|tsx))$",
+    re.IGNORECASE,
+)
+_TEST_CONFIG_RE = re.compile(
+    r"^(?:pytest\.ini|(?:vitest|jest|playwright)\.config\.[A-Za-z0-9]+)$",
+    re.IGNORECASE,
+)
+_SKIP_SCAN_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".pytest_cache"}
+
+
+def _dir_has_tests(root):
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return False
+    for entry in entries:
+        name = entry.name
+        low = name.lower()
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        if is_dir:
+            if low in _TEST_DIR_NAMES:
+                try:
+                    if any(os.scandir(entry.path)):
+                        return True
+                except OSError:
+                    pass
+            continue
+        if _TEST_FILE_RE.match(name) or _TEST_CONFIG_RE.match(name):
+            return True
+        if low == "package.json":
+            try:
+                with open(entry.path, "r", encoding="utf-8") as fh:
+                    pkg = json.load(fh)
+                script = str((pkg.get("scripts") or {}).get("test") or "").strip()
+                if script and "no test specified" not in script.lower():
+                    return True
+            except Exception:
+                pass
+        elif low == "pyproject.toml":
+            try:
+                with open(entry.path, "r", encoding="utf-8", errors="ignore") as fh:
+                    if "[tool.pytest" in fh.read(32768):
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def workspace_has_tests(cwd, changed_files=None):
+    """Detect whether the active workspace has a real test suite (root + 1st-level subdirs)."""
+    roots = []
+    if cwd and os.path.isdir(str(cwd)):
+        roots.append(os.path.abspath(str(cwd)))
+    elif changed_files:
+        for f in changed_files:
+            parent = os.path.dirname(os.path.abspath(str(f)))
+            if os.path.isdir(parent) and parent not in roots:
+                roots.append(parent)
+    for root in roots:
+        if _dir_has_tests(root):
+            return True
+        try:
+            for entry in os.scandir(root):
+                if entry.name.lower() in _SKIP_SCAN_DIRS:
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False) and _dir_has_tests(entry.path):
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return False
 
 
 def cdp_request(cmd):
@@ -707,6 +863,24 @@ def response_is_error(resp):
         code = exit_code(resp)
         return code is not None and code != 0
     return False
+
+
+ZERO_TESTS_RE = re.compile(
+    r"(?:\bcollected\s+0\s+items\b|\bno\s+tests\s+ran\b|\b0\s+passing\b|\bran\s+0\s+tests\b)",
+    re.IGNORECASE,
+)
+
+
+def response_output_text(resp):
+    if isinstance(resp, dict):
+        parts = [str(resp[k]) for k in ("output", "stdout", "stderr", "text", "content") if resp.get(k)]
+        return "\n".join(parts)
+    return str(resp or "")
+
+
+def response_has_zero_tests(resp):
+    text = response_output_text(resp)
+    return bool(text and ZERO_TESTS_RE.search(text))
 
 
 def tool_result_ok(tool, resp):
@@ -783,6 +957,7 @@ def finish_edit(sid, path):
         save(sid, "need_verify", nv)
     else:
         changed["code"] = cap(list(changed.get("code", [])) + [full])
+    changed["edit_seq"] = int(changed.get("edit_seq") or 0) + 1
     changed["at"] = time.time()
     save(sid, "changed", changed)
     clear_verification(sid)
@@ -923,13 +1098,28 @@ def cmd_post(inp, ok):
             path = ti.get("file_path") or ti.get("path")
             finish_edit(sid, str(path) if path else "")
     elif tool == "BrowserVerify" or tool.startswith(DEVTOOLS_VERIFY_PREFIXES):
-        save(sid, "verified", {"ok": True, "via": "browser" if tool == "BrowserVerify" else "mcp", "tool": tool, "at": time.time()})
+        edit_seq = int(load(sid, "changed").get("edit_seq") or 0)
+        save(sid, "verified", {
+            "ok": True, "via": "browser" if tool == "BrowserVerify" else "mcp",
+            "tool": tool, "verify_seq": edit_seq + 1, "at": time.time(),
+        })
     elif tool in ("Bash", "PowerShell"):
         cmd = str(ti.get("command") or "")
+        edit_seq = int(load(sid, "changed").get("edit_seq") or 0)
         if cdp_request(cmd):
-            save(sid, "verified", {"ok": True, "via": "cdp", "tool": tool, "at": time.time()})
-        if test_cmd(cmd) and exit_code(resp) == 0:
-            save(sid, "ran-check", {"ok": True, "cmd": cmd[:200], "exit_code": 0, "at": time.time()})
+            save(sid, "verified", {"ok": True, "via": "cdp", "tool": tool, "verify_seq": edit_seq + 1, "at": time.time()})
+        tier = verify_tier(cmd)
+        if tier and exit_code(resp) == 0:
+            if tier == "test" and response_has_zero_tests(resp):
+                log("post-zero-tests", tool=tool, sid=sid, cmd=cmd[:200])
+            else:
+                prev = load(sid, "ran-check")
+                prev_fresh = int(prev.get("verify_seq", edit_seq + 1)) > edit_seq
+                if not (prev.get("ok") and prev_fresh and prev.get("tier") == "test" and tier != "test"):
+                    save(sid, "ran-check", {
+                        "ok": True, "tier": tier, "cmd": cmd[:200],
+                        "exit_code": 0, "verify_seq": edit_seq + 1, "at": time.time(),
+                    })
         toks = first_segment_tokens(cmd)
         if toks:
             first = basename(toks[0])
@@ -958,6 +1148,7 @@ def cmd_stop(inp):
                 need_verify["at"] = time.time()
             elif is_code(path):
                 changed["code"] = cap(list(changed.get("code", [])) + [path])
+        changed["edit_seq"] = int(changed.get("edit_seq") or 0) + 1
         changed["at"] = time.time()
         save(sid, "changed", changed)
         save(sid, "need_verify", need_verify)
@@ -970,19 +1161,27 @@ def cmd_stop(inp):
     verified = load(sid, "verified")
     ran_check = load(sid, "ran-check")
     processed = load(sid, "gate-processed")
+    edit_seq = int(changed.get("edit_seq") or 0)
 
     reasons = []
     front_files = need_verify.get("files", []) or []
-    if front_files and not verified.get("ok"):
+    front_verified = bool(verified.get("ok")) and int(verified.get("verify_seq", edit_seq + 1)) > edit_seq
+    if front_files and not front_verified:
         reasons.append(("frontend", len(front_files)))
     code_changes = changed.get("code", []) or []
-    if code_changes and not ran_check.get("ok"):
+    has_tests = workspace_has_tests(inp.get("cwd"), code_changes)
+    ran_tier = ran_check.get("tier") or ("test" if ran_check.get("ok") else "")
+    ran_fresh = int(ran_check.get("verify_seq", edit_seq + 1)) > edit_seq
+    code_verified = bool(ran_check.get("ok")) and ran_fresh and (ran_tier == "test" or not has_tests)
+    if code_changes and not code_verified:
         reasons.append(("code", len(code_changes)))
 
     details = []
     for reason, count in reasons:
         if reason == "frontend":
             details.append("前端已改但未验证：%d 个文件。请用 Chrome DevTools MCP：list_pages → evaluate_script / take_screenshot。" % count)
+        elif has_tests and ran_check.get("ok") and ran_fresh and ran_tier == "static_check":
+            details.append("代码已改 %d 次：工作区存在测试套件，仅运行静态检查不足以通过，请运行真实测试（pytest / npm test / vitest 等）。" % count)
         else:
             details.append("代码已改 %d 次但未跑验证命令。请运行 npm test / pytest / py_compile，或实际跑一次。" % count)
 
@@ -995,8 +1194,8 @@ def cmd_stop(inp):
             blocked.append((reason, count))
         else:
             released.append((reason, count))
-            log("stop", logname="stop-gate.log", decision="release",
-                reason=reason, sid=sid, note="release reason=gate-processed")
+            log("unverified_release", logname="stop-gate.log", decision="release",
+                unverified_release=True, reason=reason, sid=sid, note="release reason=gate-processed")
 
     if details:
         try:
@@ -1012,6 +1211,9 @@ def cmd_stop(inp):
             if reason == "frontend":
                 lines.append("  - FRONTEND EDITED BUT NOT VERIFIED: %d file(s). Use Chrome DevTools MCP: "
                              "list_pages → evaluate_script / take_screenshot." % count)
+            elif has_tests and ran_check.get("ok") and ran_fresh and ran_tier == "static_check":
+                lines.append("  - CODE CHANGED %d time(s): STATIC CHECK ONLY IS INSUFFICIENT when a test suite exists. "
+                             "Run real tests (pytest / npm test / vitest)." % count)
             else:
                 lines.append("  - CODE CHANGED %d time(s) BUT NO VERIFICATION COMMAND RAN. "
                              "Run npm test / pytest / py_compile / actually run it." % count)
@@ -1024,9 +1226,17 @@ def cmd_stop(inp):
         sys.exit(2)
 
     if released:
+        rel_reasons = [r for r, _count in released]
+        save(sid, "unverified_release", {
+            "unverified_release": True,
+            "sid": sid,
+            "reasons": rel_reasons,
+            "ts": now_iso(),
+            "at": time.time(),
+        })
         for reason, _count in released:
-            sys.stderr.write("[STOP GATE] RELEASED WITHOUT VERIFICATION: %s (second Stop). "
-                             "See stop-gate.log.\n" % reason)
+            sys.stderr.write("[STOP GATE][UNVERIFIED_RELEASE] RELEASED WITHOUT VERIFICATION: %s (second Stop). "
+                             "Audit recorded in stop-gate.log.\n" % reason)
         sys.stderr.flush()
         sys.exit(0)
 
