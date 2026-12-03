@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import sys
@@ -71,6 +72,7 @@ DENY_REASON = {
     "R6": "禁止 format 格式化盘符。",
     "R7": "禁止 Remove-Item -Recurse -Force 指向盘根/用户目录/家目录。",
     "R7-ENC": "禁止提交无法解码的 PowerShell 编码命令：载荷不可判定即拦截。",
+    "PROTECTED_PATH": "禁止向受保护的系统目录或客户端安装目录写入/修改文件。",
     "INV": "改代码前必须先调查目标文件/目录。",
 }
 
@@ -668,6 +670,129 @@ CODE_EXT = (".js", ".jsx", ".ts", ".tsx", ".vue", ".py", ".go", ".rs", ".java",
             ".c", ".cpp", ".h", ".cs", ".rb", ".php", ".swift", ".kt")
 
 
+WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _strip_win_extended_prefix(path):
+    """剥离 Windows 扩展路径前缀（\\?\\UNC\\、\\?\\ 及正斜杠变体）。"""
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    slash = text.replace("\\", "/")
+    low = slash.lower()
+    if low.startswith("//?/unc/"):
+        return "\\\\" + text[8:] if os.name == "nt" else "//" + slash[8:]
+    if low.startswith("//?/"):
+        return text[4:]
+    return text
+
+
+def normalize_guard_path(path, cwd=""):
+    """统一路径归一化管线：realpath → 剥离扩展前缀 → normcase → / 分隔符。"""
+    cleaned = _strip_win_extended_prefix(path)
+    if not cleaned:
+        return ""
+    slash = cleaned.replace("\\", "/")
+    is_win_drive = bool(WIN_DRIVE_RE.match(slash))
+    is_unc = slash.startswith("//")
+    is_abs = is_win_drive or is_unc or slash.startswith("/") or os.path.isabs(cleaned)
+
+    if cwd and not is_abs:
+        cleaned = os.path.join(_strip_win_extended_prefix(cwd), cleaned)
+        slash = cleaned.replace("\\", "/")
+        is_win_drive = bool(WIN_DRIVE_RE.match(slash))
+        is_unc = slash.startswith("//")
+
+    if os.name == "nt":
+        try:
+            resolved = os.path.realpath(cleaned)
+        except OSError:
+            resolved = os.path.abspath(cleaned)
+        resolved = _strip_win_extended_prefix(resolved)
+        norm = os.path.normcase(resolved).replace("\\", "/")
+    else:
+        if is_win_drive or is_unc:
+            if is_unc:
+                rest = posixpath.normpath("/" + slash.lstrip("/")).lstrip("/")
+                norm = ("//" + rest).lower()
+            else:
+                drive = slash[:2].lower()
+                rest = slash[2:] or "/"
+                norm = drive + posixpath.normpath(rest if rest.startswith("/") else "/" + rest).lower()
+        else:
+            try:
+                resolved = os.path.realpath(cleaned)
+            except OSError:
+                resolved = os.path.abspath(cleaned)
+            resolved = _strip_win_extended_prefix(resolved)
+            norm = os.path.normcase(resolved).replace("\\", "/")
+
+    if norm != "/":
+        norm = norm.rstrip("/")
+    return norm
+
+
+def is_path_within(path_norm, prefix_norm):
+    """按完整路径段前缀匹配，防止 /app 误匹配 /app2。"""
+    if not path_norm or not prefix_norm:
+        return False
+    if prefix_norm == "/":
+        return path_norm.startswith("/")
+    p = path_norm.rstrip("/")
+    pre = prefix_norm.rstrip("/")
+    return p == pre or p.startswith(pre + "/")
+
+
+def protected_dirs():
+    """返回归一化后的受保护目录列表（系统目录、客户端安装目录及可选环境变量扩展）。"""
+    candidates = [
+        "/etc", "/usr", "/bin", "/sbin", "/var", "/boot",
+        "/system", "/library", "/applications",
+        "C:/Windows", "C:/Program Files", "C:/Program Files (x86)",
+    ]
+    for env_key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            candidates.append(val)
+
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        candidates.append(os.path.join(local_appdata, "Programs", "Antigravity"))
+        candidates.append(os.path.join(local_appdata, "Programs", "WorkBuddy"))
+
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        candidates.append(os.path.join(home, ".workbuddy"))
+        candidates.append(os.path.join(home, "AppData", "Local", "Programs", "Antigravity"))
+        candidates.append(os.path.join(home, "AppData", "Local", "Programs", "WorkBuddy"))
+
+    extra = os.environ.get("GATE_PROTECTED_DIRS", "").strip()
+    if extra:
+        for item in extra.split(os.pathsep):
+            if item.strip():
+                candidates.append(item.strip())
+
+    result = []
+    seen = set()
+    for raw in candidates:
+        norm = normalize_guard_path(raw)
+        if norm and norm != "/" and norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
+
+
+def find_protected_dir(path, cwd=""):
+    """检查目标路径是否落入受保护目录，返回 (normalized_path, matched_prefix)。"""
+    norm = normalize_guard_path(path, cwd=cwd)
+    if not norm:
+        return "", ""
+    for prefix in protected_dirs():
+        if is_path_within(norm, prefix):
+            return norm, prefix
+    return norm, ""
+
+
 def normpath(path):
     return os.path.abspath(path).replace("\\", "/")
 
@@ -859,10 +984,19 @@ def cmd_pre(inp):
                  sid=sid, tool=tool, rule=rule)
 
     if tool in ("Edit", "Write", "MultiEdit"):
+        cwd = str(inp.get("cwd") or "")
         raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
         if not raw_paths:
             single = str(ti.get("file_path") or ti.get("path") or "")
             raw_paths = [single] if single else []
+        for target in raw_paths:
+            if not target:
+                continue
+            norm_target, matched_dir = find_protected_dir(target, cwd=cwd)
+            if matched_dir:
+                deny("禁止向受保护目录写入或修改文件：%s（受保护前缀：%s，规则 PROTECTED_PATH）"
+                     % (norm_target, matched_dir),
+                     sid=sid, tool=tool, rule="PROTECTED_PATH")
         inv = load(sid, "investigated")
         pending = load(sid, "pending_edits")
         pending_changed = False

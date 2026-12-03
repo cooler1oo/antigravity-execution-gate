@@ -71,6 +71,11 @@ def _first(args, keys):
     return ""
 
 
+def _is_abs_like(path):
+    s = str(path or "").replace("\\", "/")
+    return os.path.isabs(path) or s.startswith("/") or (len(s) >= 2 and s[0].isalpha() and s[1] == ":")
+
+
 def _tool_input(name, args):
     """Normalise Antigravity's PascalCase args into gate's snake_case keys."""
     out = {}
@@ -91,7 +96,7 @@ def _tool_input(name, args):
         for item in args["edits"]:
             if isinstance(item, dict) and item.get("path"):
                 p = str(item["path"])
-                if cwd and not os.path.isabs(p):
+                if cwd and not _is_abs_like(p):
                     p = os.path.join(cwd, p)
                 paths.append(p)
         if paths:
