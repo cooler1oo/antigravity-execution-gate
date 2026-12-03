@@ -1066,12 +1066,14 @@ NO_MATCH_RE = re.compile(r"\b(?:no matches(?:\s+found)?|0\s+match(?:es)?)\b", re
 
 def _extract_paths_from_text(text, base_dirs):
     out = []
-    if not text or NO_MATCH_RE.search(text.strip()):
+    if not text:
         return out
     for line in text.splitlines():
         m = GREP_LINE_RE.match(line)
         if m:
             out.append(m.group(1).strip())
+            continue
+        if NO_MATCH_RE.search(line):
             continue
         hm = GREP_HEADING_RE.match(line)
         if hm:
@@ -1243,13 +1245,18 @@ def finish_edit(sid, path, cwd=""):
     clear_verification(sid)
 
 
+def _extract_tool_paths(ti):
+    raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
+    if raw_paths:
+        return [str(p) for p in raw_paths if p]
+    single = ti.get("file_path") or ti.get("path")
+    return [str(single)] if single else []
+
+
 def drop_pending(sid, tool, ti, cwd=""):
     if tool not in ("Edit", "Write", "MultiEdit"):
         return
-    raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
-    if not raw_paths:
-        single = ti.get("file_path") or ti.get("path")
-        raw_paths = [single] if single else []
+    raw_paths = _extract_tool_paths(ti)
     if not raw_paths:
         return
     pending = load(sid, "pending_edits")
@@ -1257,8 +1264,6 @@ def drop_pending(sid, tool, ti, cwd=""):
         return
     changed = False
     for path in raw_paths:
-        if not path:
-            continue
         for key in (normalize_guard_path(path, cwd=cwd), _resolve_fs_path(path, cwd=cwd)):
             if key in pending:
                 pending.pop(key, None)
@@ -1274,14 +1279,9 @@ def failure_affects_verification(tool, ti, sid, cwd=""):
     if tool.startswith(DEVTOOLS_VERIFY_PREFIXES):
         return True
     if tool in ("Edit", "Write", "MultiEdit"):
-        raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
-        if not raw_paths:
-            single = ti.get("file_path") or ti.get("path")
-            raw_paths = [single] if single else []
+        raw_paths = _extract_tool_paths(ti)
         pending = load(sid, "pending_edits")
         for path in raw_paths:
-            if not path:
-                continue
             if normalize_guard_path(path, cwd=cwd) in pending or _resolve_fs_path(path, cwd=cwd) in pending:
                 return True
     return False
@@ -1332,13 +1332,8 @@ def cmd_pre(inp):
 
     if tool in ("Edit", "Write", "MultiEdit"):
         cwd = str(inp.get("cwd") or "")
-        raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
-        if not raw_paths:
-            single = str(ti.get("file_path") or ti.get("path") or "")
-            raw_paths = [single] if single else []
+        raw_paths = _extract_tool_paths(ti)
         for target in raw_paths:
-            if not target:
-                continue
             norm_target, matched_dir = find_protected_dir(target, cwd=cwd)
             if matched_dir:
                 deny("禁止向受保护目录写入或修改文件：%s（受保护前缀：%s，规则 PROTECTED_PATH）"
@@ -1348,8 +1343,6 @@ def cmd_pre(inp):
         pending = load(sid, "pending_edits")
         pending_changed = False
         for target in raw_paths:
-            if not target:
-                continue
             fs_path = _resolve_fs_path(target, cwd=cwd)
             if is_code(fs_path) or is_front(fs_path):
                 norm_target = normalize_guard_path(target, cwd=cwd)
@@ -1391,24 +1384,15 @@ def cmd_post(inp, ok):
         return
     log("post", decision="success", tool=tool, sid=sid, exit_code=exit_code(resp))
     if tool == "Read":
-        raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
-        if raw_paths:
-            for p in raw_paths:
-                add_investigated_file(sid, p, cwd=cwd)
-        else:
-            add_investigated_file(sid, ti.get("file_path") or ti.get("path"), cwd=cwd)
+        for p in _extract_tool_paths(ti):
+            add_investigated_file(sid, p, cwd=cwd)
     elif tool == "Grep":
         search_root = str(ti.get("path") or ti.get("root") or "")
         for matched in extract_search_matched_files(resp, search_root=search_root, cwd=cwd):
             add_investigated_file(sid, matched, cwd=cwd)
     elif tool in ("Edit", "Write", "MultiEdit"):
-        raw_paths = ti.get("file_paths") if isinstance(ti.get("file_paths"), list) else []
-        if raw_paths:
-            for p in raw_paths:
-                finish_edit(sid, str(p) if p else "", cwd=cwd)
-        else:
-            path = ti.get("file_path") or ti.get("path")
-            finish_edit(sid, str(path) if path else "", cwd=cwd)
+        for p in _extract_tool_paths(ti):
+            finish_edit(sid, p, cwd=cwd)
     elif tool == "BrowserVerify" or tool.startswith(DEVTOOLS_VERIFY_PREFIXES):
         edit_seq = int(load(sid, "changed").get("edit_seq") or 0)
         save(sid, "verified", {
@@ -1441,6 +1425,20 @@ def cmd_post(inp, ok):
                     if os.path.isabs(arg) or re.match(r"^[A-Za-z]:[\\/]", arg):
                         add_investigated_file(sid, arg)
                         break
+
+
+def _find_git_root(start):
+    """从活动目录向上查找 .git 根目录（兼容普通 .git 目录与 git worktree .git 文件）。"""
+    cur = os.path.realpath(os.path.abspath(str(start or os.getcwd())))
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return os.path.normcase(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return ""
+        cur = parent
 
 
 def cmd_stop(inp):
@@ -1556,11 +1554,11 @@ def cmd_stop(inp):
         import json as _json
         import subprocess as _sp
         _runner = os.environ.get("GATE_CHECKS_RUNNER") or os.path.join(GATE_HOME, "checks", "run.py")
-        _signed_path = os.path.join(GATE_HOME, "adopted.json")
+        _signed_path = os.environ.get("GATE_ADOPTED_FILE") or os.path.join(GATE_HOME, "adopted.json")
         _raw_cwd = str(inp.get("cwd") or "").strip() or os.getcwd()
-        _cwd = os.path.normcase(os.path.abspath(_raw_cwd))
-        if os.path.isfile(_runner) and os.path.isdir(os.path.join(_cwd, ".git")):
-            _r = _sp.run([sys.executable, _runner, "--status", "--target", _cwd],
+        _git_root = _find_git_root(_raw_cwd)
+        if os.path.isfile(_runner) and _git_root:
+            _r = _sp.run([sys.executable, _runner, "--status", "--target", _git_root],
                          capture_output=True, text=True, timeout=5)
             _signed = {}
             try:
@@ -1570,7 +1568,7 @@ def cmd_stop(inp):
                     _signed = _loaded
             except (OSError, ValueError):
                 _signed = {}
-            _is_signed = bool(_signed.get(_cwd))
+            _is_signed = bool(_signed.get(_git_root))
             if _r.returncode == 1 and _is_signed:
                 try:
                     os.makedirs(STATE_DIR, exist_ok=True)
@@ -1583,7 +1581,7 @@ def cmd_stop(inp):
                                  "(run.py --install). Detail in last-block.txt\n")
                 sys.stderr.flush()
                 sys.exit(2)
-            _hint_key = "_hinted_" + _cwd
+            _hint_key = "_hinted_" + _git_root
             if _r.returncode == 1 and not _is_signed and not _signed.get(_hint_key):
                 _signed[_hint_key] = time.time()
                 try:

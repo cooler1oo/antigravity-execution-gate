@@ -211,6 +211,62 @@ def test_mcp_read_slices_unlocks_only_read_targets_including_windows_line_ranges
     assert "INV" in (out_unread.get("reason") or ""), out_unread
 
 
+def test_mcp_read_slices_supports_multi_segment_line_ranges(tmp_path):
+    state_dir = str(tmp_path / "state")
+    work = tmp_path / "work"
+    src = work / "src"
+    src.mkdir(parents=True)
+    f_rel = src / "rel_multi.py"
+    f_abs = src / "abs_multi.py"
+    f_unread = src / "unread.py"
+    for f in (f_rel, f_abs, f_unread):
+        f.write_text("v = 1\n", encoding="utf-8")
+
+    sid = str(uuid.uuid4())
+    run_hook(
+        "post",
+        {
+            "conversationId": sid,
+            "cwd": str(work),
+            "toolCall": {
+                "name": "mcp_agy-dart_fast_read_slices",
+                "args": {
+                    "cwd": str(work),
+                    "lineRanges": [
+                        "src/rel_multi.py:1-5,9-12",
+                        f"{f_abs}:1-5,10-20,30",
+                    ],
+                },
+            },
+        },
+        state_dir,
+    )
+
+    for allowed in (f_rel, f_abs):
+        out = run_hook(
+            "pre",
+            {
+                "conversationId": sid,
+                "cwd": str(work),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(allowed)}},
+            },
+            state_dir,
+        )
+        assert out == {"decision": "allow"}, f"Expected allow for {allowed}, got {out}"
+
+    out_unread = run_hook(
+        "pre",
+        {
+            "conversationId": sid,
+            "cwd": str(work),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(f_unread)}},
+        },
+        state_dir,
+    )
+    assert out_unread.get("decision") == "deny", out_unread
+    assert "INV" in (out_unread.get("reason") or ""), out_unread
+
+
 def test_native_grep_search_unlocks_only_matched_files(tmp_path):
     state_dir = str(tmp_path / "state")
     work = tmp_path / "work"
@@ -318,6 +374,61 @@ def test_mcp_batch_search_unlocks_only_matched_files(tmp_path):
                     },
                 ]
             },
+        },
+        state_dir,
+    )
+
+    out_hit = run_hook(
+        "pre",
+        {
+            "conversationId": sid,
+            "cwd": str(work),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(hit_ts)}},
+        },
+        state_dir,
+    )
+    assert out_hit == {"decision": "allow"}, out_hit
+
+    out_miss = run_hook(
+        "pre",
+        {
+            "conversationId": sid,
+            "cwd": str(work),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(miss_ts)}},
+        },
+        state_dir,
+    )
+    assert out_miss.get("decision") == "deny", out_miss
+    assert "INV" in (out_miss.get("reason") or ""), out_miss
+
+
+def test_mcp_batch_search_mixed_hit_and_zero_matches_keeps_hit(tmp_path):
+    state_dir = str(tmp_path / "state")
+    work = tmp_path / "work"
+    src = work / "src"
+    src.mkdir(parents=True)
+    hit_ts = src / "mixed_hit.ts"
+    miss_ts = src / "mixed_miss.ts"
+    hit_ts.write_text("export const token = 1;\n", encoding="utf-8")
+    miss_ts.write_text("export const other = 2;\n", encoding="utf-8")
+
+    sid = str(uuid.uuid4())
+    run_hook(
+        "post",
+        {
+            "conversationId": sid,
+            "cwd": str(work),
+            "toolCall": {
+                "name": "mcp_agy-dart_fast_batch_search",
+                "args": {"cwd": str(work), "queries": [{"pattern": "token"}, {"pattern": "nope"}]},
+            },
+            "output": (
+                "## query 1: token\n"
+                "src/mixed_hit.ts:1:export const token = 1;\n"
+                "\n"
+                "## src/mixed_miss.ts (0 matches)\n"
+                "No matches found\n"
+            ),
         },
         state_dir,
     )

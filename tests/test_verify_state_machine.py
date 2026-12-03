@@ -392,3 +392,56 @@ def test_second_stop_unverified_release_persists_audit_and_warns_stderr(tmp_path
     audit_data = json.loads(audit_file.read_text(encoding="utf-8"))
     assert audit_data.get("unverified_release") is True
     assert "code" in (audit_data.get("reasons") or [])
+
+
+def test_mcp_run_checks_textual_failure_rejected_without_exit_code(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "app.py"
+
+    failing_outputs = [
+        "## [FAIL] pytest -q\nAssertionError: boom\n",
+        "## [PASS] ruff check .\nChecks: 1/2 passed, 1 failed\n",
+    ]
+    for text_out in failing_outputs:
+        sid = str(uuid.uuid4())
+        _edit_code_file(sid, target, state_dir, work)
+        run_hook(
+            "post",
+            {
+                "conversationId": sid,
+                "cwd": str(work),
+                "toolCall": {
+                    "name": "mcp_agy-dart_fast_run_checks",
+                    "args": {"commands": [{"command": "pytest -q"}]},
+                },
+                "output": text_out,
+            },
+            state_dir,
+            cwd=work,
+        )
+        out, _ = run_hook("stop", {"conversationId": sid, "cwd": str(work)}, state_dir, cwd=work)
+        assert out.get("decision") == "continue", (
+            f"textual failure output {text_out!r} without exit_code must be rejected, got {out}"
+        )
+
+    # Positive control: all checks passed (0 failed) without exit_code must still pass
+    sid_pass = str(uuid.uuid4())
+    _edit_code_file(sid_pass, target, state_dir, work)
+    run_hook(
+        "post",
+        {
+            "conversationId": sid_pass,
+            "cwd": str(work),
+            "toolCall": {
+                "name": "mcp_agy-dart_fast_run_checks",
+                "args": {"commands": [{"command": "pytest -q"}]},
+            },
+            "output": "## [PASS] pytest -q\nChecks: 2/2 passed, 0 failed\n",
+        },
+        state_dir,
+        cwd=work,
+    )
+    out_pass, _ = run_hook("stop", {"conversationId": sid_pass, "cwd": str(work)}, state_dir, cwd=work)
+    assert out_pass == {}, f"passing run_checks output should clear stop gate, got {out_pass}"

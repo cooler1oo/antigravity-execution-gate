@@ -163,6 +163,100 @@ def test_gate_stop_checks_hint() -> None:
         assert "checks" in r.stderr and "run.py" in r.stderr, r.stderr + r.stdout
 
 
+def test_gate_stop_discovers_git_root_from_subdir_and_worktree() -> None:
+    """Stop 钩子应从子目录向上查找 .git 根，同时兼容普通目录与 worktree .git 文件（US 15）。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        plugin = root / "execution-gate"
+        shutil.copytree(KIT, plugin)
+        adopted_path = plugin / "adopted.json"
+        if adopted_path.exists():
+            adopted_path.unlink()
+
+        base_env = dict(os.environ)
+        base_env["GATE_HOME"] = str(plugin)
+        base_env["PLUGIN_ROOT"] = str(plugin)
+        base_env["GATE_STATE_DIR"] = str(plugin / "data")
+        base_env["GATE_LOG_DIR"] = str(plugin / "data")
+        base_env.pop("GATE_ADOPTED_FILE", None)
+
+        # 1) Monorepo 深层子目录：未登记时给出一次性提示并按 repo 根目录记账
+        mono = root / "mono-repo"
+        subdir = mono / "frontend" / "src"
+        subdir.mkdir(parents=True)
+        (mono / ".git").mkdir()
+
+        r_hint = subprocess.run(
+            [sys.executable, str(plugin / "scripts" / "agate.py"), "stop"],
+            cwd=str(subdir),
+            input=json.dumps({"conversationId": "stop-subdir-hint", "cwd": str(subdir)}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=base_env,
+            timeout=30,
+        )
+        assert r_hint.returncode == 0, r_hint.stderr
+        assert "checks" in r_hint.stderr and "run.py" in r_hint.stderr, r_hint.stderr + r_hint.stdout
+        mono_key = os.path.normcase(str(mono.resolve()))
+        adopted_data = json.loads(adopted_path.read_text(encoding="utf-8"))
+        assert ("_hinted_" + mono_key) in adopted_data, adopted_data
+
+        # 2) Monorepo 已登记但规则缺失：从子目录触发 Stop 应拦截（continue）
+        adopted_path.write_text(json.dumps({mono_key: True}), encoding="utf-8")
+        r_block = subprocess.run(
+            [sys.executable, str(plugin / "scripts" / "agate.py"), "stop"],
+            cwd=str(subdir),
+            input=json.dumps({"conversationId": "stop-subdir-block", "cwd": str(subdir)}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=base_env,
+            timeout=30,
+        )
+        out_block = json.loads(r_block.stdout.strip() or "{}")
+        assert out_block.get("decision") == "continue", out_block
+        assert "rules incomplete" in (out_block.get("reason") or ""), out_block
+
+        # 3) Git worktree（.git 为文件）：从 worktree 子目录触发 Stop 同样能识别根目录并提示/拦截
+        wt = root / "wt-repo"
+        wt_sub = wt / "packages" / "app"
+        wt_sub.mkdir(parents=True)
+        (wt / ".git").write_text("gitdir: ../mono-repo/.git/worktrees/wt-repo\n", encoding="utf-8")
+        wt_key = os.path.normcase(str(wt.resolve()))
+
+        r_wt_hint = subprocess.run(
+            [sys.executable, str(plugin / "scripts" / "agate.py"), "stop"],
+            cwd=str(wt_sub),
+            input=json.dumps({"conversationId": "stop-wt-hint", "cwd": str(wt_sub)}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=base_env,
+            timeout=30,
+        )
+        assert "checks" in r_wt_hint.stderr and "run.py" in r_wt_hint.stderr, r_wt_hint.stderr + r_wt_hint.stdout
+
+        adopted_path.write_text(json.dumps({wt_key: True}), encoding="utf-8")
+        r_wt_block = subprocess.run(
+            [sys.executable, str(plugin / "scripts" / "agate.py"), "stop"],
+            cwd=str(wt_sub),
+            input=json.dumps({"conversationId": "stop-wt-block", "cwd": str(wt_sub)}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=base_env,
+            timeout=30,
+        )
+        out_wt = json.loads(r_wt_block.stdout.strip() or "{}")
+        assert out_wt.get("decision") == "continue", out_wt
+        assert "rules incomplete" in (out_wt.get("reason") or ""), out_wt
+
+
 def test_git_root_discovery_from_subdirectory() -> None:
     """从 Git 仓库深层子目录运行 --install 和 --status 时，应向上定位 .git 根目录。"""
     with tempfile.TemporaryDirectory() as td:

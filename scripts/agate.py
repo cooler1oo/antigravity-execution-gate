@@ -110,7 +110,7 @@ def _tool_input(name, args):
             vals = args.get(key)
             if isinstance(vals, list):
                 for v in vals:
-                    p = re.sub(r":\d+(?:-\d+)?$", "", str(v).strip())
+                    p = re.sub(r":\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$", "", str(v).strip())
                     if p:
                         paths.append(os.path.join(cwd, p) if cwd and not _is_abs_like(p) else p)
         if isinstance(args.get("slices"), list):
@@ -213,8 +213,12 @@ def do_pre(inp):
     emit(_pass_decision())
 
 
+def _raw_response(inp):
+    return inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
+
+
 def _extract_output_text(inp):
-    resp = inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
+    resp = _raw_response(inp)
     if isinstance(resp, dict):
         parts = []
         for k in ("output", "stdout", "stderr", "text", "content"):
@@ -227,7 +231,7 @@ def _extract_output_text(inp):
 
 def _extract_failed_exit(inp):
     """从 PostToolUse 载荷里尽量识别非 0 退出码，防止测试跑红却被当成验证通过。"""
-    resp = inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
+    resp = _raw_response(inp)
     if isinstance(resp, dict):
         for k in ("exit_code", "exitCode", "code"):
             if k in resp:
@@ -243,6 +247,10 @@ def _extract_failed_exit(inp):
     m = re.search(r"Command exited with code\s+([1-9]\d*)", text)
     if m:
         return int(m.group(1))
+    if re.search(r"(?m)^\s*##\s*\[FAIL", text) or re.search(
+        r"\bChecks:\s*\d+/\d+\s+passed,\s*[1-9]\d*\s+failed\b", text, re.IGNORECASE
+    ):
+        return 1
     return 0
 
 
@@ -260,7 +268,7 @@ def do_post(inp):
         }
         ok = False
     else:
-        raw_resp = inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
+        raw_resp = _raw_response(inp)
         if isinstance(raw_resp, dict):
             resp_obj = dict(raw_resp)
             resp_obj.setdefault("exit_code", 0)
