@@ -10,6 +10,7 @@ JSON on stdin, JSON on stdout, cwd = plugin directory.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,8 +59,20 @@ def check(label, condition, detail=""):
 
 
 def main():
+    global PASS, FAIL
+    PASS = 0
+    FAIL = 0
     state = tempfile.mkdtemp(prefix="agate-test-")
     work = tempfile.mkdtemp(prefix="agate-work-")
+    isolated_plugin = tempfile.mkdtemp(prefix="agate-plugin-")
+    try:
+        return _run_suite(state, work, isolated_plugin)
+    finally:
+        for d in (state, work, isolated_plugin):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def _run_suite(state, work, isolated_plugin):
     target = os.path.join(work, "demo.py")
     with open(target, "w", encoding="utf-8") as fh:
         fh.write("print(1)\n")
@@ -93,12 +106,12 @@ def main():
     check("项目内 install.cmd 放行", out == {"decision": "allow"}, out)
     out, _ = run("pre", {
         "conversationId": sid,
-        "toolCall": {"name": "run_command", "args": {"CommandLine": "python C:\\Users\\39681\\AppData\\Local\\Programs\\Antigravity\\install.py"}},
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "python C:\\Users\\alice\\AppData\\Local\\Programs\\Antigravity\\install.py"}},
     }, state)
     check("Antigravity 安装树 install.py 被拦", out.get("decision") == "deny" and "R1" in (out.get("reason") or ""), out)
     out, _ = run("pre", {
         "conversationId": sid,
-        "toolCall": {"name": "run_command", "args": {"CommandLine": "C:\\Users\\39681\\.workbuddy\\install.cmd"}},
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "C:\\Users\\alice\\.workbuddy\\install.cmd"}},
     }, state)
     check("WorkBuddy 安装树 install.cmd 被拦", out.get("decision") == "deny" and "R2" in (out.get("reason") or ""), out)
 
@@ -203,15 +216,20 @@ def main():
 
     # ---- 8b. default state stays inside the plugin, not WorkBuddy
     env_default = dict(os.environ)
-    for key in ("GATE_HOME", "GATE_STATE_DIR", "GATE_LOG_DIR", "GATE_RULES_FILE"):
+    for key in ("GATE_HOME", "GATE_STATE_DIR", "GATE_LOG_DIR", "GATE_RULES_FILE", "PLUGIN_DATA"):
         env_default.pop(key, None)
+    env_default["PLUGIN_ROOT"] = isolated_plugin
     subprocess.run(
         [sys.executable, ADAPTER, "session"],
         input=b'{"conversationId":"default-state-probe"}',
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=PLUGIN, timeout=30,
         env=env_default,
     )
-    check("默认状态目录在插件 data/", os.path.isdir(os.path.join(PLUGIN, "data")), os.path.join(PLUGIN, "data"))
+    check(
+        "默认状态目录在插件 data/",
+        os.path.isdir(os.path.join(isolated_plugin, "data")),
+        os.path.join(isolated_plugin, "data"),
+    )
 
     # ---- 9. garbage input fails open
     out, proc = run("pre", {"conversationId": "x", "toolCall": {"name": "run_command", "args": {}}}, state)
@@ -226,6 +244,10 @@ def main():
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
+
+
+def test_agate_end_to_end() -> None:
+    assert main() == 0
 
 
 if __name__ == "__main__":

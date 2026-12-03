@@ -53,8 +53,11 @@ RUN_ALL_FILES = {
     "conftest.py",
     "__init__.py",
     ".pre-commit-config.yaml",
+    "hooks.json",
+    "plugin.json",
+    "layer_rules.toml",
 }
-RUN_ALL_PREFIXES = (".github/", ".gitlab-ci", "scripts/related_tests.py")
+RUN_ALL_PREFIXES = (".github/", ".gitlab-ci", "scripts/", "checks/")
 SLOW_MARK = "slow"
 
 
