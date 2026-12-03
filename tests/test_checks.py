@@ -88,7 +88,7 @@ def test_gate_new_tools_and_multi_segment_test_cmd() -> None:
     import gate_core
 
     assert gate_core.test_cmd("cd backend && pytest -q")
-    assert gate_core.test_cmd(r'D:\python\python.exe -m pytest tests/')
+    assert gate_core.test_cmd(r'C:\Python312\python.exe -m pytest tests/')
     assert gate_core.test_cmd("uv run pytest")
     assert not gate_core.test_cmd("npm run build")
 
