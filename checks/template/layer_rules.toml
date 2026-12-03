@@ -1,0 +1,21 @@
+# 架构边界规则（通用声明式模板）。执行器：python -m tools.eng_checks --arch
+# 按项目实际目录结构取消注释并修改对应前缀即可，无需改动执行器代码。
+
+# 扫哪些目录（相对仓库根；执行器会自动跳过 .venv/.git/node_modules/__pycache__ 等）
+dirs = ["."]
+
+# 写库 SQL 白名单目录前缀：
+# 留空表示暂不启用写库位置限制；配置后，只有这些前缀下的文件可以出现写库 SQL，其余一律拦。
+# 示例：write_sql_allowed_prefixes = ["src/store/", "app/repositories/"]
+write_sql_allowed_prefixes = []
+
+# 分层依赖禁止规则示例（按需取消注释）：
+# [[import_deny]]
+# path_prefix = "src/domain/"
+# layer = "领域层"
+# modules = ["src.store", "src.infra"]
+
+# 数据库驱动直连禁止规则示例（按需取消注释）：
+# [[driver_deny]]
+# modules = ["pg8000", "psycopg", "psycopg2", "sqlite3", "pymysql"]
+# allowed_prefixes = ["src/store/"]
