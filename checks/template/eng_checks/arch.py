@@ -10,10 +10,13 @@
 from __future__ import annotations
 
 import ast
+import posixpath
 import re
 import tomllib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+TS_JS_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"})
 
 # 只认真正的写库语句形态，避免把错误提示里提到 DELETE 误判
 WRITE_SQL_RE = re.compile(
@@ -122,25 +125,103 @@ def _matches(rel_path: str, prefixes: object) -> bool:
     )
 
 
-def check_file(
-    rel_path: str, source: str, rules: dict[str, object] | None = None
-) -> list[Violation]:
-    """检查单个文件。rel_path 用 / 分隔、相对仓库根。"""
-    active = rules or DEFAULT_RULES
+def _strip_ts_ext(path_str: str) -> str:
+    lower = path_str.lower()
+    for ext in TS_JS_EXTS:
+        if lower.endswith(ext):
+            path_str = path_str[: -len(ext)]
+            break
+    if path_str.endswith("/index"):
+        path_str = path_str[:-6]
+    return path_str
+
+
+def _resolve_ts_module(rel_path: str, spec: str) -> str:
+    """将 TS/JS 相对导入归一为相对仓库根的 POSIX 路径；非相对导入保持原样。"""
+    cleaned = spec.strip()
+    if cleaned.startswith("."):
+        base_dir = PurePosixPath(rel_path.replace("\\", "/")).parent.as_posix()
+        joined = cleaned if base_dir in ("", ".") else f"{base_dir}/{cleaned}"
+        norm = posixpath.normpath(joined)
+        while norm.startswith("./"):
+            norm = norm[2:]
+        return _strip_ts_ext(norm)
+    return cleaned
+
+
+def _module_matches(module: str, rule_target: str) -> bool:
+    """跨语言模块匹配：支持点分前缀（src.store）与路径前缀（src/store、@app/store）。"""
+    mod = module.strip()
+    target = rule_target.strip().lstrip("./").rstrip("/")
+    if not mod or not target:
+        return False
+
+    candidates = [mod]
+    if mod.startswith("node:"):
+        candidates.append(mod[5:])
+
+    target_slash = target.replace(".", "/") if "/" not in target and not target.startswith("@") else target
+    target_dot = target.replace("/", ".")
+
+    for cand in candidates:
+        cand_clean = cand.lstrip("./").rstrip("/")
+        if (
+            cand_clean == target
+            or cand_clean.startswith(target + ".")
+            or cand_clean.startswith(target + "/")
+        ):
+            return True
+        if "/" in cand_clean:
+            cand_no_ext = _strip_ts_ext(cand_clean)
+            if cand_no_ext == target_slash or cand_no_ext.startswith(target_slash + "/"):
+                return True
+            cand_dot = cand_no_ext.replace("/", ".")
+            if cand_dot == target_dot or cand_dot.startswith(target_dot + "."):
+                return True
+        elif "." in cand_clean:
+            if cand_clean == target_dot or cand_clean.startswith(target_dot + "."):
+                return True
+    return False
+
+
+def _extract_imports_and_strings(
+    rel_path: str, source: str
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]], list[Violation]]:
+    suffix = PurePosixPath(rel_path.replace("\\", "/")).suffix.lower()
+    if suffix in TS_JS_EXTS:
+        from . import ts_guard
+
+        raw_imports = ts_guard.extract_ts_imports(source)
+        imports = [(ln, _resolve_ts_module(rel_path, spec)) for ln, spec in raw_imports]
+        strings = ts_guard.extract_ts_strings(source)
+        return imports, strings, []
+
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
-        return [Violation(rel_path, exc.lineno or 0, "语法", f"无法解析：{exc.msg}")]
+        return [], [], [Violation(rel_path, exc.lineno or 0, "语法", f"无法解析：{exc.msg}")]
+    return _imports(tree), _strings(tree), []
+
+
+def check_file(
+    rel_path: str, source: str, rules: dict[str, object] | None = None
+) -> list[Violation]:
+    """检查单个文件（支持 Python 与 TS/JS）。rel_path 用 / 分隔、相对仓库根。"""
+    active = rules or DEFAULT_RULES
+    norm_rel = rel_path.replace("\\", "/")
+    imports, strings, parse_errors = _extract_imports_and_strings(norm_rel, source)
+    if parse_errors:
+        return parse_errors
 
     out: list[Violation] = []
 
     allowed = active.get("write_sql_allowed_prefixes", [])
-    if isinstance(allowed, list) and allowed and not _matches(rel_path, allowed):
-        for lineno, text in _strings(tree):
+    if isinstance(allowed, list) and allowed and not _matches(norm_rel, allowed):
+        for lineno, text in strings:
             if WRITE_SQL_RE.search(text):
                 out.append(
                     Violation(
-                        rel_path,
+                        norm_rel,
                         lineno,
                         "禁止越层写库",
                         f"出现写库 SQL；只允许在 {', '.join(str(p) for p in allowed)} 中写库",
@@ -153,15 +234,15 @@ def check_file(
             if not isinstance(rule, dict):
                 continue
             prefix = str(rule.get("path_prefix", ""))
-            if not prefix or not rel_path.startswith(prefix):
+            if not prefix or not norm_rel.startswith(prefix):
                 continue
             layer = str(rule.get("layer", "该层"))
             modules = [str(m) for m in rule.get("modules", [])]
-            for lineno, module in _imports(tree):
-                if any(module == m or module.startswith(m + ".") for m in modules):
+            for lineno, module in imports:
+                if any(_module_matches(module, m) for m in modules):
                     out.append(
                         Violation(
-                            rel_path,
+                            norm_rel,
                             lineno,
                             f"{layer}依赖违规",
                             f"import 了 {module}；违反 layer_rules.toml 分层边界约束",
@@ -172,14 +253,14 @@ def check_file(
         for rule in drivers:
             if not isinstance(rule, dict):
                 continue
-            if _matches(rel_path, rule.get("allowed_prefixes")):
+            if _matches(norm_rel, rule.get("allowed_prefixes")):
                 continue
             modules = [str(m) for m in rule.get("modules", [])]
-            for lineno, module in _imports(tree):
-                if any(module == m or module.startswith(m + ".") for m in modules):
+            for lineno, module in imports:
+                if any(_module_matches(module, m) for m in modules):
                     out.append(
                         Violation(
-                            rel_path,
+                            norm_rel,
                             lineno,
                             "不得直连数据库驱动",
                             f"import 了 {module}；数据库访问只能经允许的数据层",
@@ -188,11 +269,12 @@ def check_file(
     return out
 
 
-SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build"}
+SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build", ".next"}
+SOURCE_EXTS = frozenset({".py"}) | TS_JS_EXTS
 
 
 def scan(root: Path, rules: dict[str, object] | None = None) -> list[Violation]:
-    """按配置扫指定目录。目录不存在时跳过：规则暂时没有对象，不算失败。"""
+    """按配置扫指定目录（同时覆盖 Python 与 TS/JS 源文件）。目录不存在时跳过。"""
     if rules is None:
         try:
             active = load_rules(root / RULES_FILE)
@@ -210,21 +292,25 @@ def scan(root: Path, rules: dict[str, object] | None = None) -> list[Violation]:
         base = root / name
         if not base.is_dir():
             continue
-        for path in sorted(base.rglob("*.py")):
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in SOURCE_EXTS:
+                continue
             if SKIP_DIRS & set(path.relative_to(root).parts):
                 continue
             rel = path.relative_to(root).as_posix()
             scanned += 1
-            out.extend(check_file(rel, path.read_text(encoding="utf-8"), active))
+            out.extend(
+                check_file(rel, path.read_text(encoding="utf-8", errors="replace"), active)
+            )
 
     if scanned == 0 and dirs != ["."]:
-        # 显式指定了子目录却一个 .py 都没扫到，说明配置目录名大概率写错了。
+        # 显式指定了子目录却一个源文件都没扫到，说明配置目录名大概率写错了。
         out.append(
             Violation(
                 RULES_FILE,
                 0,
                 "规则空转",
-                f"按 dirs={dirs} 没扫到任何 .py 文件；请确认规则里的目录名对不对",
+                f"按 dirs={dirs} 没扫到任何 Python 或 TS/JS 源文件；请确认规则里的目录名对不对",
             )
         )
     return out

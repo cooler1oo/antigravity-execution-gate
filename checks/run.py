@@ -33,7 +33,20 @@ TS_JS_MARKERS = (
     "next.config.js",
     "next.config.mjs",
 )
-TS_JS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+TS_JS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
+ESLINT_CONFIG_FILES = (
+    "eslint.config.js",
+    "eslint.config.mjs",
+    "eslint.config.cjs",
+    "eslint.config.ts",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.json",
+    ".eslintrc.yml",
+    ".eslintrc.yaml",
+)
+BIOME_CONFIG_FILES = ("biome.json", "biome.jsonc")
 PLACEHOLDERS = ("<!-- PART", "TODO(生成)", "待补")
 HOOKS = ("pre-commit", "commit-msg", "pre-push")
 SIGNED_FILE = HERE.parent / "adopted.json"
@@ -202,6 +215,95 @@ def format_language_profile(profile: dict[str, object]) -> str:
     return "generic"
 
 
+def _find_local_or_path_bin(tool_name: str, proj_dir: Path, repo_root: Path) -> str | None:
+    """按 项目本地 node_modules/.bin -> 仓库根 node_modules/.bin -> PATH 顺序查找工具。"""
+    suffixes = (".cmd", ".exe", ".bat", "") if os.name == "nt" else ("",)
+    search_roots = [proj_dir]
+    if repo_root != proj_dir:
+        search_roots.append(repo_root)
+    for base in search_roots:
+        bin_dir = base / "node_modules" / ".bin"
+        if not bin_dir.is_dir():
+            continue
+        for ext in suffixes:
+            candidate = bin_dir / f"{tool_name}{ext}"
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which(tool_name)
+
+
+def _has_eslint_config(proj_dir: Path) -> bool:
+    if any((proj_dir / name).is_file() for name in ESLINT_CONFIG_FILES):
+        return True
+    pkg = proj_dir / "package.json"
+    if pkg.is_file():
+        import json
+
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and "eslintConfig" in data:
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def _has_biome_config(proj_dir: Path) -> bool:
+    return any((proj_dir / name).is_file() for name in BIOME_CONFIG_FILES)
+
+
+def run_adaptive_local_tools(
+    repo_root: Path, profile: dict[str, object] | None = None
+) -> int:
+    """根据 Language Profile 自适应调用本地 tsc / Biome / ESLint；缺失 tsc 时显式告警。"""
+    active_profile = profile or detect_language_profile(repo_root)
+    ts_dirs = active_profile.get("ts_js", [])
+    if not isinstance(ts_dirs, list) or not ts_dirs:
+        return 0
+
+    failed = False
+    for raw_rel in ts_dirs:
+        rel = str(raw_rel)
+        proj_dir = repo_root if rel == "." else repo_root / rel
+        if not proj_dir.is_dir():
+            continue
+
+        # 1. TypeScript: 检测到 tsconfig.json 时优先本地 tsc --noEmit，缺失则显式告警
+        if (proj_dir / "tsconfig.json").is_file():
+            tsc_bin = _find_local_or_path_bin("tsc", proj_dir, repo_root)
+            if tsc_bin:
+                print(f"[checks] 运行 tsc --noEmit ({rel})")
+                rc = subprocess.run([tsc_bin, "--noEmit"], cwd=proj_dir).returncode
+                if rc != 0:
+                    failed = True
+            else:
+                tsconfig_rel = "tsconfig.json" if rel == "." else f"{rel}/tsconfig.json"
+                print(
+                    f"[checks] WARNING: 检测到 {tsconfig_rel}，但未找到本地或全局 tsc，"
+                    "已跳过 TypeScript 类型检查（请运行 npm install 或安装 typescript）"
+                )
+
+        # 2. Biome: 检测到 biome.json(c) 且本地/PATH 存在 biome 时执行
+        if _has_biome_config(proj_dir):
+            biome_bin = _find_local_or_path_bin("biome", proj_dir, repo_root)
+            if biome_bin:
+                print(f"[checks] 运行 biome check ({rel})")
+                rc = subprocess.run([biome_bin, "check", "."], cwd=proj_dir).returncode
+                if rc != 0:
+                    failed = True
+
+        # 3. ESLint: 检测到 ESLint 配置且本地/PATH 存在 eslint 时执行
+        if _has_eslint_config(proj_dir):
+            eslint_bin = _find_local_or_path_bin("eslint", proj_dir, repo_root)
+            if eslint_bin:
+                print(f"[checks] 运行 eslint ({rel})")
+                rc = subprocess.run([eslint_bin, "."], cwd=proj_dir).returncode
+                if rc != 0:
+                    failed = True
+
+    return 1 if failed else 0
+
+
 def status(target: Path) -> int:
     repo_root = find_git_root(target) or target
     profile = detect_language_profile(repo_root)
@@ -326,22 +428,32 @@ def main() -> int:
     repo_root = find_git_root(target) or target
     code = run_project_tool(repo_root, args.mode)
     if code is not None:
+        if args.mode == "all":
+            local_code = run_adaptive_local_tools(repo_root)
+            return code if code != 0 else local_code
         return code
+
+    base_code = 0
     # 项目自带文档检查时直接调用，避免重复实现。
     if (repo_root / "tools" / "doc_checks" / "__init__.py").is_file():
         print("[checks] 用项目自带文档检查")
-        return subprocess.run(
+        base_code = subprocess.run(
             [sys.executable, "-B", "-m", "tools.doc_checks", "--all"], cwd=repo_root
         ).returncode
+    else:
+        problems = markdown_problems(repo_root)
+        if not problems:
+            print(f"[checks] 通用检查通过：{repo_root}")
+        else:
+            for item in problems:
+                print(item)
+            print(f"[checks] {len(problems)} 处不合规")
+            base_code = 1
 
-    problems = markdown_problems(repo_root)
-    if not problems:
-        print(f"[checks] 通用检查通过：{repo_root}")
-        return 0
-    for item in problems:
-        print(item)
-    print(f"[checks] {len(problems)} 处不合规")
-    return 1
+    if args.mode == "all":
+        local_code = run_adaptive_local_tools(repo_root)
+        return base_code if base_code != 0 else local_code
+    return base_code
 
 
 if __name__ == "__main__":

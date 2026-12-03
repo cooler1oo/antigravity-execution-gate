@@ -26,10 +26,10 @@ repos:
       #   files: ^src/.*\.py$
       #   pass_filenames: false
       - id: arch-boundaries
-        name: 架构边界（按 layer_rules.toml 检查）
+        name: 架构边界（按 layer_rules.toml 跨语言检查）
         entry: python -B -m tools.eng_checks --arch
         language: system
-        types: [python]
+        files: \.(py|ts|tsx|js|jsx|mjs|cjs|mts|cts)$
         pass_filenames: false
       - id: ts-universal-guard
         name: TS/JS 通用双轨守卫（密钥/类型逃逸/吞错/前端越权）

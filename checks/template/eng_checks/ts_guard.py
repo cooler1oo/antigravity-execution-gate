@@ -73,7 +73,10 @@ def _is_ident_part(ch: str) -> bool:
 
 
 def _lex_ts_js(
-    source: str, *, strip_strings: bool = True
+    source: str,
+    *,
+    strip_strings: bool = True,
+    strings_out: list[tuple[int, str]] | None = None,
 ) -> tuple[str, list[tuple[int, str]]]:
     """纯 Python 轻量 TS/JS 词法器。
 
@@ -82,6 +85,7 @@ def _lex_ts_js(
       按 `strip_strings` 决定是否剥离字符串/模板静态文本内容；
       正确识别正则字面量与模板插值 `${...}`（支持嵌套）。
     - `comments` 为 `(start_line, comment_text)` 列表，供 `@ts-ignore` 等注释指令检查使用。
+    - 若传入 `strings_out`，则额外收集 `(start_line, literal_text)` 供 SQL 等静态字符串规则使用。
     """
     out: list[str] = []
     comments: list[tuple[int, str]] = []
@@ -91,6 +95,8 @@ def _lex_ts_js(
     can_start_regex = True
     # 栈记录模板插值内部的大括号嵌套深度；非空表示当前处于模板插值表达式中
     template_brace_stack: list[int] = []
+    # 栈记录嵌套模板字符串的 (start_line, 静态文本片段列表)
+    template_text_stack: list[tuple[int, list[str]]] = []
     in_template_text = False
 
     def emit_blank(ch: str) -> None:
@@ -102,6 +108,8 @@ def _lex_ts_js(
         if in_template_text:
             if ch == "\\" and i + 1 < n:
                 nxt = source[i + 1]
+                if strings_out is not None and template_text_stack:
+                    template_text_stack[-1][1].append(ch + nxt)
                 if strip_strings:
                     emit_blank(ch)
                     emit_blank(nxt)
@@ -116,15 +124,22 @@ def _lex_ts_js(
                 out.append("`")
                 in_template_text = False
                 can_start_regex = False
+                if strings_out is not None and template_text_stack:
+                    tpl_line, parts = template_text_stack.pop()
+                    strings_out.append((tpl_line, "".join(parts)))
                 i += 1
                 continue
             if ch == "$" and i + 1 < n and source[i + 1] == "{":
                 out.append("${")
                 in_template_text = False
                 template_brace_stack.append(0)
+                if strings_out is not None and template_text_stack:
+                    template_text_stack[-1][1].append(" ")
                 can_start_regex = True
                 i += 2
                 continue
+            if strings_out is not None and template_text_stack:
+                template_text_stack[-1][1].append(ch)
             if strip_strings:
                 emit_blank(ch)
             else:
@@ -211,6 +226,8 @@ def _lex_ts_js(
         # 普通字符串 '...' / "..."
         if ch in ("'", '"'):
             quote = ch
+            str_start_line = line
+            content_start = i + 1
             out.append(quote)
             i += 1
             while i < n:
@@ -228,6 +245,8 @@ def _lex_ts_js(
                     i += 2
                     continue
                 if c == quote:
+                    if strings_out is not None:
+                        strings_out.append((str_start_line, source[content_start:i]))
                     out.append(quote)
                     i += 1
                     break
@@ -245,6 +264,8 @@ def _lex_ts_js(
         if ch == "`":
             out.append("`")
             in_template_text = True
+            if strings_out is not None:
+                template_text_stack.append((line, []))
             i += 1
             continue
 
@@ -318,6 +339,13 @@ def strip_ts_js(source: str, *, strip_strings: bool = True) -> str:
     """剥离 TS/JS 注释（及可选普通字符串/正则内容），严格保留行号与模板插值代码。"""
     stripped, _ = _lex_ts_js(source, strip_strings=strip_strings)
     return stripped
+
+
+def extract_ts_strings(source: str) -> list[tuple[int, str]]:
+    """提取 TS/JS 中的普通字符串与模板字符串字面量（排除注释与正则字面量）。"""
+    collected: list[tuple[int, str]] = []
+    _lex_ts_js(source, strip_strings=True, strings_out=collected)
+    return collected
 
 
 def _norm_rel(rel_path: str) -> str:
@@ -446,14 +474,25 @@ _SERVER_OR_TOOL_DIRS = frozenset(
 
 
 def extract_ts_imports(source: str) -> list[tuple[int, str]]:
-    """基于轨道 B 词法剥离结果提取 TS/JS 导入语句（含多行 import/export/require/import()）。"""
-    code = strip_ts_js(source, strip_strings=False)
+    """基于轨道 B 词法剥离结果提取 TS/JS 导入语句（含多行 import/export/require/import()）。
+
+    在注释与字符串均被等长替换为空格的 stripped 文本上匹配语法骨架，再按偏移从源码切片还原模块名，
+    彻底避免注释或字符串内的伪导入误报。
+    """
+    stripped = strip_ts_js(source, strip_strings=True)
     found: list[tuple[int, str]] = []
-    for match in _TS_IMPORT_RE.finditer(code):
-        spec = match.group("m1") or match.group("m2") or match.group("m3") or match.group("m4")
+    for match in _TS_IMPORT_RE.finditer(stripped):
+        group_name = next(
+            (name for name in ("m1", "m2", "m3", "m4") if match.group(name) is not None),
+            None,
+        )
+        if group_name is None:
+            continue
+        start, end = match.span(group_name)
+        spec = source[start:end]
         if not spec:
             continue
-        lineno = code.count("\n", 0, match.start()) + 1
+        lineno = stripped.count("\n", 0, match.start()) + 1
         found.append((lineno, spec))
     return found
 
