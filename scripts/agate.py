@@ -12,6 +12,7 @@ Standard library only. Fail-open: any internal error exits 0 with no decision.
 import io
 import json
 import os
+import re
 import sys
 import contextlib
 
@@ -109,14 +110,14 @@ def _tool_input(name, args):
             vals = args.get(key)
             if isinstance(vals, list):
                 for v in vals:
-                    p = str(v).split(":", 1)[0]
+                    p = re.sub(r":\d+(?:-\d+)?$", "", str(v).strip())
                     if p:
-                        paths.append(os.path.join(cwd, p) if cwd and not os.path.isabs(p) else p)
+                        paths.append(os.path.join(cwd, p) if cwd and not _is_abs_like(p) else p)
         if isinstance(args.get("slices"), list):
             for s in args["slices"]:
                 if isinstance(s, dict) and s.get("path"):
-                    p = str(s["path"])
-                    paths.append(os.path.join(cwd, p) if cwd and not os.path.isabs(p) else p)
+                    p = str(s["path"]).strip()
+                    paths.append(os.path.join(cwd, p) if cwd and not _is_abs_like(p) else p)
         if paths:
             out["file_path"] = paths[0]
             out["file_paths"] = paths
@@ -214,7 +215,6 @@ def do_pre(inp):
 
 def _extract_failed_exit(inp):
     """从 PostToolUse 载荷里尽量识别非 0 退出码，防止测试跑红却被当成验证通过。"""
-    import re
     resp = inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
     if isinstance(resp, dict):
         for k in ("exit_code", "exitCode", "code"):
@@ -248,7 +248,15 @@ def do_post(inp):
         }
         ok = False
     else:
-        payload["tool_response"] = {"exit_code": 0}
+        raw_resp = inp.get("toolResponse") or inp.get("tool_response") or inp.get("response") or inp.get("output")
+        if isinstance(raw_resp, dict):
+            resp_obj = dict(raw_resp)
+            resp_obj.setdefault("exit_code", 0)
+            payload["tool_response"] = resp_obj
+        elif raw_resp is not None:
+            payload["tool_response"] = {"exit_code": 0, "output": raw_resp}
+        else:
+            payload["tool_response"] = {"exit_code": 0}
         ok = True
     _call(gate_core.cmd_post, payload, ok)
     emit({})
