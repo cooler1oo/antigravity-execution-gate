@@ -31,6 +31,12 @@ repos:
         language: system
         types: [python]
         pass_filenames: false
+      - id: ts-universal-guard
+        name: TS/JS 通用双轨守卫（密钥/类型逃逸/吞错/前端越权）
+        entry: python -B -m tools.eng_checks --ts-guard
+        language: system
+        files: (\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$|(^|/)\.env(\.|$))
+        pass_filenames: false
       - id: commit-size
         name: 提交大小（防一次塞一坨）
         entry: python -B -m tools.eng_checks --staged
