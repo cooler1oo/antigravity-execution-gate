@@ -658,6 +658,27 @@ def first_segment_tokens(cmd):
     return tokens(strip_env_assign(segments[0]))
 
 
+def _unwrap_agy_dart_cli_filter(toks):
+    """Decode the underlying command when agy-dart PreToolUse rewrites a command via cli-filter.mjs."""
+    if len(toks) < 4:
+        return ""
+    script_norm = toks[1].replace("\\", "/").lower()
+    if not script_norm.endswith("/agy-dart/hooks/cli-filter.mjs"):
+        return ""
+    for i in range(2, len(toks) - 1):
+        if toks[i] == "--b64":
+            raw = toks[i + 1]
+            if not raw.startswith("b:"):
+                return ""
+            payload = raw[2:]
+            pad = "=" * (-len(payload) % 4)
+            try:
+                return base64.urlsafe_b64decode(payload + pad).decode("utf-8")
+            except Exception:
+                return ""
+    return ""
+
+
 def _segment_verify_tier(segment):
     """Return 'test', 'static_check', or '' for a single command segment."""
     toks = tokens(strip_env_assign(segment))
@@ -698,6 +719,9 @@ def _segment_verify_tier(segment):
             return "test"
         return ""
     if first == "node":
+        unwrapped = _unwrap_agy_dart_cli_filter(toks)
+        if unwrapped:
+            return verify_tier(unwrapped)
         if "--test" in toks[1:]:
             return "test"
         if any(re.search(r"test.*\.(?:js|mjs|cjs|ts)$", t.replace("\\", "/").lower()) for t in toks[1:]):

@@ -436,6 +436,17 @@ def test_git_hooks_and_eng_checks_decoupled_from_agent_state() -> None:
         )
 
 
+def test_status_survives_gbk_stdio() -> None:
+    """Windows 默认 GBK 控制台下输出 ✓/✗ 不得抛出 UnicodeEncodeError。"""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env.pop("PYTHONUTF8", None)
+        env["PYTHONIOENCODING"] = "gbk"
+        r = run(["--status", "--target", td], env=env)
+        assert r.returncode in (0, 1), r.stdout + r.stderr
+        assert "UnicodeEncodeError" not in r.stderr
+
+
 def main() -> int:
     tests = [
         test_status_on_non_git,

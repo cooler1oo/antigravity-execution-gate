@@ -445,3 +445,56 @@ def test_mcp_run_checks_textual_failure_rejected_without_exit_code(tmp_path: Pat
     )
     out_pass, _ = run_hook("stop", {"conversationId": sid_pass, "cwd": str(work)}, state_dir, cwd=work)
     assert out_pass == {}, f"passing run_checks output should clear stop gate, got {out_pass}"
+
+
+def test_agy_dart_cli_filter_rewritten_command_verification(tmp_path: Path) -> None:
+    """agy-dart PreToolUse 改写后的 cli-filter.mjs 测试命令应解码真实载荷，既不误拦也不可伪造。"""
+    import base64
+
+    state_dir = tmp_path / "state"
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "tests").mkdir()
+    (work / "tests" / "test_demo.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    target = work / "app.py"
+
+    def enc(cmd: str) -> str:
+        return "b:" + base64.urlsafe_b64encode(cmd.encode("utf-8")).decode("ascii").rstrip("=")
+
+    filter_script = "C:/Users/tester/.gemini/config/plugins/agy-dart/hooks/cli-filter.mjs"
+
+    # 1) 真实 pytest 被 agy-dart 改写后，应正常通过 Stop 闸门
+    sid_ok = str(uuid.uuid4())
+    _edit_code_file(sid_ok, target, state_dir, work)
+    rewritten_pytest = f'node "{filter_script}" --rule pytest --b64 {enc("pytest -q")} --session {enc("s1")}'
+    run_hook(
+        "post",
+        {
+            "conversationId": sid_ok,
+            "cwd": str(work),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": rewritten_pytest}},
+            "toolResponse": {"exitCode": 0, "stdout": "1 passed in 0.02s"},
+        },
+        state_dir,
+        cwd=work,
+    )
+    out_ok, _ = run_hook("stop", {"conversationId": sid_ok, "cwd": str(work)}, state_dir, cwd=work)
+    assert out_ok == {}, f"agy-dart rewritten pytest should clear stop gate, got {out_ok}"
+
+    # 2) 伪造 --rule pytest 但真实 --b64 载荷为 echo hi，必须拒绝
+    sid_fake = str(uuid.uuid4())
+    _edit_code_file(sid_fake, target, state_dir, work)
+    rewritten_fake = f'node "{filter_script}" --rule pytest --b64 {enc("echo hi")} --session {enc("s2")}'
+    run_hook(
+        "post",
+        {
+            "conversationId": sid_fake,
+            "cwd": str(work),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": rewritten_fake}},
+            "toolResponse": {"exitCode": 0, "stdout": "hi"},
+        },
+        state_dir,
+        cwd=work,
+    )
+    out_fake, _ = run_hook("stop", {"conversationId": sid_fake, "cwd": str(work)}, state_dir, cwd=work)
+    assert out_fake.get("decision") == "continue", f"spoofed cli-filter rule must not clear gate, got {out_fake}"

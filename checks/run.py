@@ -409,7 +409,19 @@ def _sign(path: str) -> None:
     signed_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
+def _configure_stdio() -> None:
+    """在 Windows GBK 等窄编码终端下避免输出 ✓/✗ 触发 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    _configure_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", default=".")
     ap.add_argument("--mode", choices=["arch", "guard", "all"], default="arch")
